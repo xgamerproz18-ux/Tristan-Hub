@@ -1,7 +1,11 @@
 --!nocheck
 -- Tristan Hub (RollBrawl)
 -- Game: RollBrawl, PlaceId 127888232241302, Universe 10774764208. Built from dump ShiroNekoDump_127888232241302_20261205_185958.
--- Version: 1.2.0 (window first, game modules loaded after it with time limits, lists filled after; Auto guild rewards + guild boss; event inspector; Stop All & Close; open/close key).
+-- Version: 1.4.1 (Fast summon runs on its own thread again, so rolling is never slowed by the other jobs; a floating button that opens AND closes the UI, drag to move).
+--   1.4.0: (Auto best team by the game's own power).
+--   1.3.1: (long runs: jobs inline in one thread, no Client.* requires, expired entries pruned, memory on Home).
+--   1.3.0: (raid party: host / join / pet vote; knocked out: TRY AGAIN).
+--   1.2.0: (window first, game modules loaded after it with time limits, lists filled after; Auto guild rewards + guild boss; event inspector; Stop All & Close; open/close key).
 --   1.1.2: (each tab is built on its own thread; a step that errors or never finishes is named in that tab and on Home).
 --   1.1.1: (each tab of the window is built on its own: an error shows in that tab, the rest still works).
 --   1.1.0: (Auto Raid, Auto Element Rush, team per mode, auto claim rewards, Discord webhook).
@@ -16,6 +20,10 @@
 --   Remotes.Rush       RF  ("start", rushId) / ("continue") / ("quit") / ("leave")         (BossRushUI)
 --   Remotes.Roll       RF  (count, bannerId|nil, nil|"free", featuredKey|nil, tierId|nil)  (UI.DoRoll; featured only for the standard banner)
 --   Remotes.Raid       RF  ("create", diffIdx, bossKey) / ("start") / ("back") / ("leave")         (RaidUI create(), result window, lobby)
+--   Remotes.Raid       RF  ("list") -> {parties={{id,leader,boss,diff,n}}} / ("join", id) / ("vote", owner)   (RaidUI pageJoin, vote page)
+--   Remotes.Party      RE  server -> client (kind, party): "closed" or {state="lobby"/"vote"/"fight", leader, members, cands, votes, voteT}
+--   Remotes.Revive     RF  ("again")  (ReviveUI TRY AGAIN; offer = Battle "rvoffer" {op="offer", raid, leader, tries})
+--   Remotes.SetTeam    RE  FireServer({heroKey,...})  (UI.CommitTeam for the active slot; the game restarts the wave)
 --   Remotes.Elem       RF  ("start", bossKey) / ("leave")                                   (ElemRushUI FIGHT / result window)
 --   Remotes.TeamSlot   RE  FireServer(slot)                                                 (UI.UseTeamSlot with the team window closed)
 --   Remotes.Guild      RF  ("view") / ("checkin") / ("claim") / ("quest", id) / ("bossclaim") / ("bossstart") / ("bossagain") / ("bossquit")  (GuildUI)
@@ -29,7 +37,7 @@
 -- switches that spend (Auto summon) are never saved ON, webhook links never in code.
 
 (function()
-local VERSION="1.2.0"
+local VERSION="1.4.1"
 local ENV=(type(getgenv)=="function" and getgenv()) or _G
 if type(ENV.TristanRB)=="table" and type(ENV.TristanRB.Stop)=="function" then pcall(ENV.TristanRB.Stop) end
 local HUB={}
@@ -65,6 +73,9 @@ local D={
     AutoStory=false, StoryPick="Continue", StoryStage="1-1", StoryDiff=1, StoryAfter="Next", StoryLeaveWait=120,
     FocusBoss=false, FocusElite=false,
     AutoRaid=false, RaidBoss="raid_gun", RaidDiff=1, RaidRepeat=true, RaidDelay=3,
+    RaidStyle="Solo", PartyMin=4, PartyWait=60, JoinWait=120, JoinBoss=true, JoinFallback="Wait", PartyVote="Mine",
+    AutoRetry=false, RetryDelay=1,
+    AutoBest=false, BestMargin=2,
     AutoER=false, ERBosses={}, ERLeave=true, ERDelay=2,
     TeamWB=0, TeamRush=0, TeamRaid=0, TeamStory=0, TeamInf=0,
     AutoClaim=false, AutoGuild=false, AutoGBoss=false, GBLeave=true, TeamGBoss=0, GBDelay=2,
@@ -107,6 +118,10 @@ local function loadcfg()
     local fold,n={},0
     for k,v in pairs(c.Folded) do if type(k)=="string" and type(v)=="boolean" and n<200 then fold[k]=v; n=n+1 end end
     c.Folded=fold
+    c.RaidStyle=oneOf(c.RaidStyle,{"Solo","Host","Join"},"Solo"); c.JoinFallback=oneOf(c.JoinFallback,{"Wait","Host","Solo"},"Wait")
+    c.PartyVote=oneOf(c.PartyVote,{"Mine","Leader"},"Mine")
+    c.PartyMin=math.floor(clamp(c.PartyMin,2,4)); c.PartyWait=clamp(c.PartyWait,10,600); c.JoinWait=clamp(c.JoinWait,20,600); c.RetryDelay=clamp(c.RetryDelay,0,10)
+    c.BestMargin=clamp(c.BestMargin,0,50)
     c.GBDelay=clamp(c.GBDelay,0,15); c.TeamGBoss=math.floor(clamp(c.TeamGBoss,0,5))
     c.MenuKey=oneOf(c.MenuKey,{"RightControl","LeftControl","RightShift","LeftAlt","Insert","F1","K"},"RightControl")
     if (tonumber(c.Schema) or 1)<2 then c.Schema=2 end -- 1 -> 2: only new keys (defaults above), nothing renamed
@@ -124,7 +139,8 @@ local R={Run=true,Ready=false,Hydrating=false,Conns={},Inv={},StartAt=clock(),Mo
     Sum={on=false,n=0,next=0,note="",got={},tooFast=0,pulled=0,lastStop=""},
     Bags={next=0,n=0,prev=nil,sentAt=0,note=""},
     Focus={cur=nil,want=nil,at=0,tries=0,sent=0,note=""},
-    Raid={waitUntil=0,runs=0,wins=0,note="",lobby=false,needLeave=false,fails=0},
+    Raid={waitUntil=0,runs=0,wins=0,note="",lobby=false,needLeave=false,fails=0,hostAt=nil,joinedAt=nil,joinId=nil,skip={},voted=nil,parties=nil},
+    Party=nil,Revive=nil,Best={note="",next=0,sentAt=nil,want=nil,n=0,preview=""},Retry={n=0,note="",tries=0,sentAt=0},
     ER={waitUntil=0,runs=0,wins=0,note="",skip={},cur=nil},
     Team={want=nil,at=0,note="",kept=nil},LeaveSince=nil,
     Claim={next=0,n=0,note="",cool={}},Stage="",
@@ -220,7 +236,18 @@ local TH={
     ["Team for Story"]="ทีมสำหรับเนื้อเรื่อง",["Team for Infinite"]="ทีมสำหรับ Infinite",
     ["Rewards"]="รางวัล",["Auto claim rewards"]="เคลมรางวัลอัตโนมัติ",
     ["Claims the daily login reward, finished quests, the quest bonus and milestones when the game shows them ready."]="เคลมรางวัลล็อกอินรายวัน เควสที่เสร็จ โบนัสเควส และ milestone เมื่อเกมขึ้นว่าพร้อม",
-    ["Webhook"]="Webhook",["Guild"]="กิลด์",["Auto guild rewards"]="เคลมรางวัลกิลด์อัตโนมัติ",
+    ["Webhook"]="Webhook",["Guild"]="กิลด์",
+    ["Best team"]="ทีมที่ดีที่สุด",["Auto best team"]="ใส่ทีมที่ดีที่สุดอัตโนมัติ",
+    ["Every minute, works out your strongest team with the game's own power number (team auras included) and puts it on while you are in Infinite mode. Changing the team restarts the wave. It changes the team slot in use."]="ทุก 1 นาที คำนวณทีมที่แรงที่สุดด้วยค่าพลังของเกมเอง (รวมออร่าทีม) แล้วใส่ให้ตอนอยู่โหมด Infinite เปลี่ยนทีมแล้วเกมจะเริ่มเวฟใหม่ และจะแก้ทีมในช่องที่ใช้อยู่",
+    ["Swap only when stronger by (%)"]="เปลี่ยนเมื่อแรงกว่าอย่างน้อย (%)",["Put the best team on now"]="ใส่ทีมที่ดีที่สุดตอนนี้",
+    ["Raid style"]="รูปแบบเรด",["Solo"]="เล่นคนเดียว",["Host a party"]="สร้างปาร์ตี้",["Join a party"]="เข้าร่วมปาร์ตี้",
+    ["Solo = a room just for you. Host = make a party, wait for players, start. Join = join an open party in this server."]="เล่นคนเดียว = ห้องของเราคนเดียว / สร้างปาร์ตี้ = สร้างห้องรอคนเข้าแล้วเริ่ม / เข้าร่วม = เข้าปาร์ตี้ที่เปิดอยู่ในเซิร์ฟนี้",
+    ["Host: start when players reach"]="สร้างปาร์ตี้: เริ่มเมื่อคนครบ",["Host: start anyway after (s)"]="สร้างปาร์ตี้: ไม่ครบก็เริ่มหลัง (วิ)",
+    ["Join: only parties of my raid boss"]="เข้าร่วม: เฉพาะห้องบอสเดียวกับที่เลือก",["Join: leave if the leader has not started after (s)"]="เข้าร่วม: ออกถ้าหัวห้องไม่เริ่มภายใน (วิ)",
+    ["Join: when no party is open"]="เข้าร่วม: ถ้าไม่มีห้องเปิด",["Wait and look again"]="รอแล้วหาใหม่",["Pet vote"]="โหวตเพ็ท",["My pet"]="เพ็ทของเรา",["The leader's pet"]="เพ็ทหัวห้อง",
+    ["Knocked out"]="ตอนทีมตาย",["Try again when the team falls"]="ตายแล้วกดเริ่มใหม่",
+    ["Presses the game's TRY AGAIN (free restart) when your team is knocked out. Never uses a Revive Token or Robux. In a raid only the leader can restart."]="ทีมตายแล้วกด TRY AGAIN (เริ่มใหม่ฟรี) ของเกมให้ ไม่ใช้ Revive Token หรือ Robux ในเรดเฉพาะหัวห้องที่เริ่มใหม่ได้",
+    ["Seconds before pressing"]="รอกี่วิก่อนกด",["Auto guild rewards"]="เคลมรางวัลกิลด์อัตโนมัติ",
     ["Daily check-in, the guild chest, finished guild quests and the guild boss reward, when the game shows them ready."]="เช็คอินรายวัน หีบกิลด์ เควสกิลด์ที่เสร็จ และรางวัลบอสกิลด์ เมื่อเกมขึ้นว่าพร้อม",
     ["Auto guild boss"]="ตีบอสกิลด์อัตโนมัติ",
     ["Fights the guild boss while you have attempts today (from Infinite). Presses TRY AGAIN while attempts are left."]="ตีบอสกิลด์จนหมดสิทธิ์วันนี้ (เริ่มจากโหมด Infinite) กด TRY AGAIN ต่อจนสิทธิ์หมด",
@@ -257,8 +284,9 @@ end
 -- holds the window); shared (rules) first, client (live state) after
 local MOD_LIST={{"Defs","Shared.Defs"},{"Story","Shared.Story"},{"WB","Shared.WorldBoss"},{"Rush","Shared.BossRush"},{"Raid","Shared.Raid"},
     {"ER","Shared.ElemRush"},{"Elements","Shared.Elements"},{"Meta","Shared.Meta"},
-    {"UI","Client.UI"},{"BannerUI","Client.BannerUI"},{"StoryUI","Client.StoryUI"},{"RushUI","Client.BossRushUI"},{"ERUI","Client.ElemRushUI"},
-    {"GuildUI","Client.GuildUI"},{"RaidUI","Client.RaidUI"},{"DuelUI","Client.DuelUI"}}
+}
+-- v1.3.1: the game's Client.* modules are no longer required (the executor may run them a second time, with their loops).
+-- Player data comes from the Data event, the mode from Battle "state" events.
 R.ModFail={}
 function HUB.loadModules(perModule)
     local left=#MOD_LIST
@@ -458,6 +486,11 @@ function F.onBattle(kind,p)
             if win then R.ER.wins=R.ER.wins+1 end
             if S.HookER then F.hook("Element Rush",L("runs ","รอบ ")..R.ER.runs..L(" · wins "," · ชนะ ")..R.ER.wins,0x59C8FF) end
         end
+    elseif kind=="rvoffer" then
+        if type(p)=="table" then
+            if p.op=="offer" then R.Revive={at=clock(),p=p,tries=0}
+            elseif p.op=="done" or p.op=="close" then R.Revive=nil end
+        end
     elseif kind=="worldboss" then
         R.WB.viewAt=-1e9
     elseif kind=="target" then
@@ -530,6 +563,16 @@ function F.leaveFor(w,m)
     if w=="gboss" then return S.GBLeave==true end
     return false
 end
+-- party (raid room) state: the game's Party event, or a stand-in right after our own create / join until that event comes
+function F.party()
+    local P=R.Party
+    if type(P)=="table" and P.state~="fight" then return P end
+    local c=clock()
+    if R.Raid.hostAt and c-R.Raid.hostAt<S.PartyWait+15 then return {state="lobby",leader=UID,members={{id=UID}},stand=true} end
+    if R.Raid.joinedAt and c-R.Raid.joinedAt<S.JoinWait+15 then return {state="lobby",leader=-1,members={},stand=true} end
+    return nil
+end
+function F.partyLeader(P) return P and P.leader==UID end
 local TEAM_KEY={gboss="TeamGBoss",wb="TeamWB",rush="TeamRush",raid="TeamRaid",story="TeamStory",inf="TeamInf"}
 function F.teamSlot(d)
     if R.Team.kept then return R.Team.kept end
@@ -598,7 +641,18 @@ function F.start(w,d)
         if F.send("erstart","Elem","start",k) then R.ER.note=L("starting ","กำลังเริ่ม ")..F.erName(k) end
     elseif w=="raid" then
         if d.raidAuto~=(S.RaidRepeat==true) then F.fire("Setting","raidAuto",S.RaidRepeat==true) end
-        if F.send("raidcreate","Raid","create",S.RaidDiff,S.RaidBoss) then R.Raid.note=L("making a raid room","กำลังสร้างห้องเรด") end
+        local style=S.RaidStyle
+        if style=="Join" and R.Raid.joinFallback then style=R.Raid.joinFallback end
+        if style=="Join" then
+            local id=R.Raid.joinId
+            if id then
+                R.Raid.joinId=nil
+                if F.send("raidjoin","Raid","join",id) then R.Raid.joinTry=id; R.Raid.note=L("joining a party","กำลังเข้าปาร์ตี้") end
+            elseif F.send("raidlist","Raid","list") then R.Raid.note=L("looking for open parties","กำลังหาปาร์ตี้ที่เปิดอยู่") end
+            return
+        end
+        R.Raid.creating=style
+        if F.send("raidcreate","Raid","create",S.RaidDiff,S.RaidBoss) then R.Raid.note=(style=="Host") and L("making a party","กำลังสร้างปาร์ตี้") or L("making a raid room","กำลังสร้างห้องเรด") end
     elseif w=="story" then
         local diff,n,why=F.storyPick(d)
         if not n then R.Story.note=tostring(why); R.Story.waitUntil=c+15; return end
@@ -648,17 +702,45 @@ function F.modeReply(p)
     elseif tag=="erleave" then
         if ok then R.Results=nil; F.waitState(p); R.ER.note=L("back from Element Rush","ออกจาก Element Rush แล้ว")
         else R.ER.note=L("leave refused: ","ออกไม่ได้: ")..fail end
+    elseif tag=="raidlist" then
+        if ok then
+            local best=nil
+            for _,pt in ipairs(type(r.parties)=="table" and r.parties or {}) do
+                if type(pt)=="table" and pt.id~=nil and (tonumber(pt.n) or 0)<4 and not (R.Raid.skip[pt.id] and c<R.Raid.skip[pt.id])
+                    and (not S.JoinBoss or pt.boss==nil or pt.boss==S.RaidBoss) then
+                    if not best or (tonumber(pt.n) or 0)>(tonumber(best.n) or 0) then best=pt end
+                end
+            end
+            if best then R.Raid.joinId=best.id; R.Raid.note=L("party found: ","เจอปาร์ตี้: ")..tostring(best.n or "?").."/4"
+            else
+                R.Raid.note=L("no open party","ไม่มีปาร์ตี้เปิดอยู่")
+                if S.JoinFallback~="Wait" then R.Raid.joinFallback=S.JoinFallback; R.Raid.note=R.Raid.note..L(" - making my own"," - สร้างเอง")
+                else R.Raid.waitUntil=c+15 end
+            end
+        else R.Raid.note=L("party list: ","อ่านรายการปาร์ตี้ไม่ได้: ")..fail; R.Raid.waitUntil=c+30 end
+    elseif tag=="raidjoin" then
+        if ok then R.Raid.joinedAt=c; R.Raid.note=L("in a party, waiting for the leader","อยู่ในปาร์ตี้ รอหัวห้องเริ่ม")
+        else R.Raid.note=L("join refused: ","เข้าไม่ได้: ")..fail; if R.Raid.joinTry then R.Raid.skip[R.Raid.joinTry]=c+120 end end
+    elseif tag=="partyvote" then
+        R.Raid.note=ok and L("pet vote sent","โหวตเพ็ทแล้ว") or (L("vote refused: ","โหวตไม่ได้: ")..fail)
+    elseif tag=="raidcreate" and R.Raid.creating=="Host" then
+        if ok then R.Raid.hostAt=c; R.Raid.fails=0; R.Raid.joinFallback=nil; R.Raid.note=L("party made, waiting for players","สร้างปาร์ตี้แล้ว รอคนเข้า")
+        else
+            R.Raid.note=L("party not made: ","สร้างปาร์ตี้ไม่ได้: ")..fail; R.Raid.fails=R.Raid.fails+1; R.Raid.needLeave=true
+            R.Raid.waitUntil=c+((R.Raid.fails>=2) and 60 or 5)
+        end
     elseif tag=="raidcreate" then
-        if ok then R.Raid.lobby=true; R.Raid.fails=0; R.Raid.note=L("raid room made, starting","สร้างห้องแล้ว กำลังเริ่ม")
+        if ok then R.Raid.lobby=true; R.Raid.fails=0; R.Raid.joinFallback=nil; R.Raid.note=L("raid room made, starting","สร้างห้องแล้ว กำลังเริ่ม")
         else
             R.Raid.note=L("room not made: ","สร้างห้องไม่ได้: ")..fail; R.Raid.fails=R.Raid.fails+1; R.Raid.needLeave=true
             R.Raid.waitUntil=c+((R.Raid.fails>=2) and 60 or 5)
         end
     elseif tag=="raidstart" then
-        R.Raid.lobby=false
+        R.Raid.lobby=false; R.Raid.hostAt=nil
         if ok then F.waitState(p); R.Raid.note=L("in the raid","อยู่ในเรด")
         else R.Raid.note=L("not started: ","เริ่มไม่ได้: ")..fail; R.Raid.needLeave=true; R.Raid.waitUntil=c+30 end
     elseif tag=="raidleave" or tag=="raidback" then
+        if tag=="raidleave" and ok then R.Party=nil; R.Raid.hostAt=nil; R.Raid.joinedAt=nil end
         if ok then R.Results=nil; R.LeaveSince=nil; if tag=="raidback" or R.Mode=="raid" then F.waitState(p) end; R.Raid.note=L("left the raid","ออกจากเรดแล้ว")
         else R.Raid.note=L("leave refused: ","ออกไม่ได้: ")..fail end
     end
@@ -692,6 +774,48 @@ function F.modeTick()
     -- raid room: start right after it is made; leave a room that could not start
     if R.Raid.lobby then F.send("raidstart","Raid","start"); return end
     if R.Raid.needLeave then R.Raid.needLeave=false; F.send("raidleave","Raid","leave"); return end
+    -- a party room (host / join): vote, start as leader, leave when waited too long or a higher mode wants you
+    local P=(S.AutoRaid or R.Raid.hostAt or R.Raid.joinedAt) and F.party() or nil
+    if P then
+        local w=F.want(now)
+        if F.leaveFor(w,"raid") then F.send("raidleave","Raid","leave"); return end
+        if P.state=="vote" then
+            local key=tostring(P.voteT or P.voteLeft or "v")
+            if R.Raid.voted~=key then
+                local pickOwner=nil
+                for _,cd in ipairs(type(P.cands)=="table" and P.cands or {}) do
+                    if type(cd)=="table" then
+                        if S.PartyVote=="Mine" and cd.owner==UID then pickOwner=cd.owner end
+                        if pickOwner==nil and cd.owner==P.leader then pickOwner=cd.owner end
+                    end
+                end
+                if pickOwner==nil and type(P.cands)=="table" and type(P.cands[1])=="table" then pickOwner=P.cands[1].owner end
+                R.Raid.voted=key
+                if pickOwner~=nil then F.send("partyvote","Raid","vote",pickOwner) end
+            end
+            return
+        end
+        if P.state=="lobby" then
+            local n=type(P.members)=="table" and #P.members or 1
+            if F.partyLeader(P) then
+                local since=R.Raid.hostAt or R.Raid.lobbySeen or c
+                R.Raid.lobbySeen=R.Raid.lobbySeen or c
+                R.Raid.note=L("party ","ปาร์ตี้ ")..n.."/4"..L(" · starting at "," · เริ่มเมื่อครบ ")..S.PartyMin..L(" or in "," หรืออีก ")..math.max(0,math.ceil(S.PartyWait-(c-since))).."s"
+                if n>=S.PartyMin or c-since>=S.PartyWait then R.Raid.lobbySeen=nil; F.send("raidstart","Raid","start") end
+            else
+                local since=R.Raid.joinedAt or R.Raid.lobbySeen or c
+                R.Raid.lobbySeen=R.Raid.lobbySeen or c
+                if c-since>=S.JoinWait then
+                    R.Raid.lobbySeen=nil
+                    if P.id~=nil then R.Raid.skip[P.id]=c+300 end
+                    R.Raid.note=L("leader did not start, leaving","หัวห้องไม่เริ่ม ออกไปหาห้องใหม่"); F.send("raidleave","Raid","leave")
+                end
+            end
+            return
+        end
+    else
+        R.Raid.lobbySeen=nil
+    end
     -- result screens
     local res=R.Results
     if res then
@@ -988,6 +1112,118 @@ function F.guildTick()
     end
 end
 
+-- ===================== knocked out: TRY AGAIN (the game's free restart; never a revive token or Robux) =====================
+function F.retryTick()
+    local Rt=R.Retry; local c=clock()
+    local p=F.invokeResult("revive",15)
+    if p then
+        local ok,r=F.reply(p)
+        if ok then Rt.n=Rt.n+1; Rt.note=L("restarted ","เริ่มใหม่แล้ว ")..Rt.n; R.Revive=nil
+        else Rt.note=L("restart refused: ","เริ่มใหม่ไม่ได้: ")..tostring(r) end
+        return
+    end
+    local V=R.Revive
+    if not S.AutoRetry or not V or R.Inv.revive then return end
+    local o=V.p
+    local mine=(o.raid~=true or o.leader==nil) or o.leader==UID
+    local tries=tonumber(o.tries)
+    if not mine then Rt.note=L("raid: only the leader can restart","เรด: หัวห้องเท่านั้นที่เริ่มใหม่ได้"); return end
+    if tries~=nil and tries<=0 then Rt.note=L("no restarts left","สิทธิ์เริ่มใหม่หมดแล้ว"); return end
+    if F.leaveFor(F.want(F.now()),R.Mode) then Rt.note=L("not restarting: a higher mode wants you","ไม่เริ่มใหม่: มีโหมดที่สำคัญกว่ารออยู่"); return end
+    if c-V.at<S.RetryDelay then return end
+    if V.sentAt and c-V.sentAt<10 then return end
+    if V.tries>=3 then return end
+    V.tries=V.tries+1; V.sentAt=c
+    F.invoke("revive","Revive","again","again")
+end
+
+-- ===================== best team: the game's own power (Meta.TeamPower = Meta.Power(Meta.FighterStats) with team auras) =====================
+function F.bestTeam(d)
+    local M=G.Meta; local Df=G.Defs
+    if not M or not Df or type(d)~="table" or type(d.owned)~="table" then return nil end
+    local size=tonumber(Df.TeamSize) or 4
+    local list={}
+    for k in pairs(d.owned) do
+        if type(k)=="string" and type(Df.Chars)=="table" and Df.Chars[k] then
+            local ok,st=pcall(M.FighterStats,d,k)
+            if ok and type(st)=="table" then
+                local ok2,pw=pcall(M.Power,st)
+                if ok2 and tonumber(pw) then list[#list+1]={k=k,p=tonumber(pw),hp=tonumber(st.hp) or 0} end
+            end
+        end
+    end
+    if #list==0 then return nil end
+    table.sort(list,function(a,b) if a.p~=b.p then return a.p>b.p end; return a.k<b.k end)
+    local copy={}
+    for k,v in pairs(d) do copy[k]=v end
+    local function tp(team) copy.team=team; local ok,v=pcall(M.TeamPower,copy); return ok and tonumber(v) or 0 end
+    local team={}
+    for i=1,math.min(size,#list) do team[i]=list[i].k end
+    local best=tp(team)
+    -- auras change the team total: try swapping in the next strongest ones while the total goes up
+    local pool={}
+    for i=1,math.min(#list,12) do pool[#pool+1]=list[i].k end
+    local improved,rounds=true,0
+    while improved and rounds<6 do
+        improved=false; rounds=rounds+1
+        for i=1,#team do
+            for _,k in ipairs(pool) do
+                local inTeam=false
+                for _,x in ipairs(team) do if x==k then inTeam=true end end
+                if not inTeam then
+                    local old=team[i]; team[i]=k
+                    local v=tp(team)
+                    if v>best then best=v; improved=true else team[i]=old end
+                end
+            end
+        end
+    end
+    -- the first two stand in front: most HP first
+    local hp={}
+    for _,e in ipairs(list) do hp[e.k]=e.hp end
+    table.sort(team,function(a,b) if (hp[a] or 0)~=(hp[b] or 0) then return (hp[a] or 0)>(hp[b] or 0) end; return a<b end)
+    best=tp(team)
+    local cur=tp(type(d.team)=="table" and d.team or {})
+    copy.team=nil
+    return team,best,cur
+end
+function F.sameTeam(a,b)
+    if type(a)~="table" or type(b)~="table" or #a~=#b then return false end
+    for i=1,#a do if a[i]~=b[i] then return false end end
+    return true
+end
+-- SetTeam restarts the Infinite wave (the game says so), so it is only sent while idle in Infinite
+function F.bestApply(force)
+    local B=R.Best; local c=clock()
+    local d=F.data()
+    local team,best,cur=F.bestTeam(d)
+    if not team then B.note=L("no data to rank champions yet","ยังไม่มีข้อมูลจัดอันดับตัวละคร"); return false end
+    local names={}
+    for _,k in ipairs(team) do names[#names+1]=F.charName(k) end
+    B.preview=table.concat(names,", ")..L(" · power "," · พลัง ")..F.fmt(best)..L(" (now "," (ตอนนี้ ")..F.fmt(cur)..")"
+    if F.sameTeam(team,d.team) then B.note=L("your team is already the best","ทีมตอนนี้ดีที่สุดแล้ว"); return false end
+    if not force and best<=cur*(1+S.BestMargin/100) then B.note=L("best is not enough stronger to swap","ทีมที่ดีกว่าแรงกว่าไม่ถึงเกณฑ์ ไม่เปลี่ยน"); return false end
+    if R.Mode~="inf" then B.note=L("waits for Infinite mode (changing the team restarts the wave)","รอโหมด Infinite (เปลี่ยนทีมแล้วเกมเริ่มเวฟใหม่)"); return false end
+    if B.sentAt and c-B.sentAt<10 then return false end
+    if F.fire("SetTeam",team) then
+        B.sentAt=c; B.want=team; B.n=B.n+1
+        B.note=L("best team sent: ","ส่งทีมที่ดีที่สุดแล้ว: ")..table.concat(names,", ")
+    end
+    return true
+end
+function F.bestTick()
+    local B=R.Best; local c=clock()
+    if B.want and B.sentAt then
+        local d=F.data()
+        if d and F.sameTeam(d.team,B.want) then B.want=nil; B.note=L("best team in use","ใช้ทีมที่ดีที่สุดแล้ว")
+        elseif c-B.sentAt>8 then B.want=nil; B.note=L("the game has not shown the new team (unconfirmed)","เกมยังไม่แสดงทีมใหม่ (ยังไม่ยืนยัน)"); B.next=c+120 end
+        return
+    end
+    if not S.AutoBest or c<B.next then return end
+    B.next=c+60
+    F.bestApply(false)
+end
+
 -- ===================== Discord webhook (link only in your config file) =====================
 function F.hook(title,desc,color)
     if not S.HookOn or S.Webhook=="" then return end
@@ -1015,17 +1251,13 @@ function F.hookTick()
 end
 
 -- ===================== jobs =====================
-local JobBusy={}
+-- v1.3.1: jobs run inline in the one worker thread (no new thread per job per tick: some executors leak them over hours).
+-- No job waits; requests run in their own thread through F.invoke.
 local function job(name,fn)
     if not R.Run or not R.Ready then return end
     if clock()-R.StartAt<3 then return end -- rule 3: nothing is sent in the first 3 s after load
-    if JobBusy[name] then return end
-    JobBusy[name]=clock()
-    task.spawn(function()
-        local ok,e=pcall(fn)
-        JobBusy[name]=nil
-        if not ok then R.LastError=name..": "..tostring(e) end
-    end)
+    local ok,e=pcall(fn)
+    if not ok then R.LastError=name..": "..tostring(e) end
 end
 HUB.job=job
 
@@ -1066,6 +1298,8 @@ function F.storyText()
 end
 function F.raidText()
     local t=L("runs ","รอบ ")..R.Raid.runs..L(" · wins "," · ชนะ ")..R.Raid.wins
+    local P=R.Party
+    if type(P)=="table" then t=t.."\n"..L("party: ","ปาร์ตี้: ")..tostring(P.state).." · "..(type(P.members)=="table" and #P.members or "?").."/4"..(P.leader==UID and L(" (you lead)"," (คุณเป็นหัวห้อง)") or "") end
     if R.Raid.note~="" then t=t.."\n"..R.Raid.note end
     return t
 end
@@ -1096,6 +1330,18 @@ function F.sumText()
     if M.note~="" then t=t.."\n"..M.note end
     return t
 end
+function F.prune()
+    local c=clock()
+    for _,t in ipairs({R.Raid.skip,R.ER.skip,R.Claim.cool,R.Guild.cool}) do
+        for k,v in pairs(t) do if type(v)=="number" and v<c then t[k]=nil end end
+    end
+end
+function F.health()
+    local kb=nil
+    pcall(function() kb=collectgarbage("count") end)
+    local up=F.mmss(clock()-R.StartAt)
+    return L("up ","รันมา ")..up..(kb and (L(" · hub+game Lua memory "," · หน่วยความจำ Lua ")..string.format("%.1f",kb/1024).." MB") or "")
+end
 function F.homeText()
     local now=F.now()
     if not R.Ready then
@@ -1103,7 +1349,7 @@ function F.homeText()
         if (R.BuildReport or "")~="" then t=t.."\n"..L("Window problems:\n","หน้าต่างมีปัญหา:\n")..R.BuildReport end
         return t
     end
-    local t=L("Now: ","ตอนนี้: ")..F.modeText()
+    local t=L("Now: ","ตอนนี้: ")..F.modeText().."\n"..F.health()
     local w=F.want(now)
     if w then t=t..L(" · next: "," · งานถัดไป: ")..F.modeText(w) end
     t=t.."\nWorld Boss: "..(S.AutoWB and L("ON","เปิด") or L("Off","ปิด")).." · "..string.gsub(F.wbText(now),"\n.*","")
@@ -1406,10 +1652,10 @@ local function NekoUILib(deps)
         local mini,fab -- set below
         local function show(v)
             local was=main.Visible
-            W._visible=v; main.Visible=v; mini.Visible=false; fab.Visible=not v
+            W._visible=v; main.Visible=v; mini.Visible=false; fab.Visible=true -- fab stays on screen as the open/close button
             if v and not was then pop.Scale=.96; tween(pop,.2,{Scale=1}) end
         end
-        local function minimise() main.Visible=false; fab.Visible=false; mini.Visible=true; W._visible=false end
+        local function minimise() main.Visible=false; fab.Visible=true; mini.Visible=true; W._visible=false end
         -- v4.7.0 (VALEN "Background & backdrop"): falling snow / petals behind the cards, and a dark tint over the game behind the window.
         -- About 26 small frames moved 24 times a second, only while the window is open and a weather is chosen.
         do
@@ -1534,13 +1780,35 @@ local function NekoUILib(deps)
         corner(mini,10); stroke(mini,C.line); pad(mini,0,6,0,6); hlist(mini,10)
         local mlogo=new("Frame",{LayoutOrder=1,Size=UDim2.fromOffset(26,26),BackgroundColor3=Lib.Accent,BorderSizePixel=0},mini); corner(mlogo)
         paint(function() mlogo.BackgroundColor3=Lib.Accent end)
-        label({Text="S",Font=FONTB,TextSize=14,TextColor3=Color3.new(1,1,1),TextXAlignment=Enum.TextXAlignment.Center,TextYAlignment=Enum.TextYAlignment.Center,Size=UDim2.fromScale(1,1),AutomaticSize=Enum.AutomaticSize.None},mlogo)
+        label({Text="T",Font=FONTB,TextSize=14,TextColor3=Color3.new(1,1,1),TextXAlignment=Enum.TextXAlignment.Center,TextYAlignment=Enum.TextYAlignment.Center,Size=UDim2.fromScale(1,1),AutomaticSize=Enum.AutomaticSize.None},mlogo)
         local miniText=label({LayoutOrder=2,Text="Tristan",Font=FONTB,TextSize=12,Size=UDim2.fromOffset(0,38),AutomaticSize=Enum.AutomaticSize.X,TextWrapped=false,TextYAlignment=Enum.TextYAlignment.Center},mini)
         local mexp=new("TextButton",{LayoutOrder=3,Size=UDim2.fromOffset(26,26),BackgroundColor3=C.card2,Text="+",Font=FONTB,TextSize=16,TextColor3=C.sub,BorderSizePixel=0},mini); corner(mexp,7)
-        fab=new("TextButton",{Name="Open",Visible=false,Size=UDim2.fromOffset(42,42),Position=UDim2.new(0,14,.5,0),AnchorPoint=Vector2.new(0,.5),BackgroundColor3=Lib.Accent,Text="S",Font=FONTB,TextSize=18,TextColor3=Color3.new(1,1,1),BorderSizePixel=0},gui)
+        fab=new("TextButton",{Name="Open",Visible=true,Size=UDim2.fromOffset(42,42),Position=UDim2.new(0,14,.5,0),AnchorPoint=Vector2.new(0,.5),BackgroundColor3=Lib.Accent,Text="T",Font=FONTB,TextSize=18,TextColor3=Color3.new(1,1,1),BorderSizePixel=0,ZIndex=50},gui)
         corner(fab); paint(function() fab.BackgroundColor3=Lib.Accent end)
         onClick(W._conns,mexp,function() show(true) end)
-        onClick(W._conns,fab,function() show(true) end)
+        -- fab: a floating button, always on screen, that opens AND closes the UI (so it works with no keyboard, e.g. on touch). Drag to move; a tap toggles.
+        do
+            local function toggle() if mini.Visible or not W._visible then show(true) else show(false) end end
+            local dragging,moved,startIn,startPos=false,false,nil,nil
+            connect(W._conns,fab.InputBegan,function(i)
+                if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then
+                    dragging=true; moved=false; startIn=i.Position; startPos=fab.Position
+                end
+            end)
+            connect(W._conns,UIS.InputChanged,function(i)
+                if dragging and (i.UserInputType==Enum.UserInputType.MouseMovement or i.UserInputType==Enum.UserInputType.Touch) then
+                    local d=i.Position-startIn
+                    if math.abs(d.X)+math.abs(d.Y)>6 then moved=true end
+                    fab.Position=UDim2.new(0,startPos.X.Offset+d.X,startPos.Y.Scale,startPos.Y.Offset+d.Y)
+                end
+            end)
+            connect(W._conns,UIS.InputEnded,function(i)
+                if dragging and (i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch) then
+                    dragging=false
+                    if not moved then toggle() end
+                end
+            end)
+        end
 
         -- ---------- tooltip: the description of a control, next to the pointer after 0.25 s ----------
         local tipBox=new("Frame",{Name="Tooltip",Visible=false,Size=UDim2.fromOffset(270,0),AutomaticSize=Enum.AutomaticSize.Y,BackgroundColor3=C.card2,BorderSizePixel=0,ZIndex=60},main)
@@ -2595,6 +2863,14 @@ buildCard(tRaid,"Raid",function()
         for i,dd in ipairs((G.Raid and G.Raid.Diffs) or {}) do if type(dd)=="table" then diffs[#diffs+1]={i,tostring(dd.name or i)..(tonumber(dd.rec) and (" (rec "..F.fmt(dd.rec)..")") or "")} end end
         return diffs
     end,false)
+    pick(s,"RaidStyle","Raid style","Solo = a room just for you. Host = make a party, wait for players, start. Join = join an open party in this server.",
+        {{"Solo",T("Solo")},{"Host",T("Host a party")},{"Join",T("Join a party")}},false)
+    slider(s,"PartyMin","Host: start when players reach","",2,4,1)
+    slider(s,"PartyWait","Host: start anyway after (s)","",10,600,10)
+    tog(s,"JoinBoss","Join: only parties of my raid boss","")
+    slider(s,"JoinWait","Join: leave if the leader has not started after (s)","",20,600,10)
+    pick(s,"JoinFallback","Join: when no party is open","",{{"Wait",T("Wait and look again")},{"Host",T("Host a party")},{"Solo",T("Solo")}},false)
+    pick(s,"PartyVote","Pet vote","",{{"Mine",T("My pet")},{"Leader",T("The leader's pet")}},false)
     tog(s,"RaidRepeat","Repeat raids (game's auto raid)","On: the game starts the next raid by itself. Off: back to Infinite after each raid and the hub starts the next one.")
     slider(s,"RaidDelay","Seconds before pressing on the result","",0,15,1)
     UI.Raid=s:Paragraph({Title=T("Status"),Desc="…"})
@@ -2664,6 +2940,10 @@ buildCard(tBattle,"Battle",function()
     tog(s,"FocusBoss","Focus the boss","Taps the boss of every wave for you, so the whole team hits it (an enemy with taunt still pulls them).")
     tog(s,"FocusElite","Focus elites too","When there is no boss in the wave, focus an elite enemy.")
     UI.Focus=s:Paragraph({Title=T("Status"),Desc="…"})
+    local sr=section(tBattle,"Knocked out","Left")
+    tog(sr,"AutoRetry","Try again when the team falls","Presses the game's TRY AGAIN (free restart) when your team is knocked out. Never uses a Revive Token or Robux. In a raid only the leader can restart.")
+    slider(sr,"RetryDelay","Seconds before pressing","",0,10,1)
+    UI.Retry=sr:Paragraph({Title=T("Status"),Desc="…"})
     local st=section(tBattle,"Team per mode","Right")
     st:Paragraph({Title="",Desc=T("Before the hub starts a mode it switches to this team slot (0 = leave the team as it is). Element Rush uses the game's own team per boss.")})
     local slots={{0,"0 ("..L("no change","ไม่เปลี่ยน")..")"},{1,"1"},{2,"2"},{3,"3"},{4,"4"},{5,"5"}}
@@ -2674,6 +2954,15 @@ buildCard(tBattle,"Battle",function()
     pick(st,"TeamGBoss","Team for Guild boss","",slots,false)
     pick(st,"TeamInf","Team for Infinite","",slots,false)
     UI.Team=st:Paragraph({Title=T("Status"),Desc="…"})
+    local sb=section(tBattle,"Best team","Right")
+    tog(sb,"AutoBest","Auto best team","Every minute, works out your strongest team with the game's own power number (team auras included) and puts it on while you are in Infinite mode. Changing the team restarts the wave. It changes the team slot in use.")
+    slider(sb,"BestMargin","Swap only when stronger by (%)","",0,50,1)
+    sb:Button({Title=T("Put the best team on now"),Callback=function()
+        if not guard() then return end
+        F.bestApply(true)
+        HUB.notify(T("Best team"),R.Best.note)
+    end})
+    UI.Best=sb:Paragraph({Title=T("Status"),Desc="…"})
     local s2=section(tBattle,"Game settings","Right")
     s2:Button({Title=T("Battle speed: set to max"),Desc=T("Sends the game's speed setting with the highest speed your account has (2x free, 3x with the pass)."),Callback=function()
         if not guard() then return end
@@ -2803,6 +3092,8 @@ function F.refreshUI()
     safeDesc(UI.Story,F.storyText())
     safeDesc(UI.Sum,F.sumText())
     safeDesc(UI.Raid,F.raidText())
+    safeDesc(UI.Best,(R.Best.preview~="" and (L("best: ","ทีมที่ดีที่สุด: ")..R.Best.preview) or L("best: not worked out yet","ทีมที่ดีที่สุด: ยังไม่ได้คำนวณ"))..(R.Best.note~="" and ("\n"..R.Best.note) or ""))
+    safeDesc(UI.Retry,(S.AutoRetry and L("ON","เปิด") or L("Off","ปิด"))..L(" · restarts "," · เริ่มใหม่ไป ")..R.Retry.n..(R.Retry.note~="" and ("\n"..R.Retry.note) or "")..(R.Revive and L("\nthe game is offering a restart","\nเกมกำลังให้เริ่มใหม่") or ""))
     safeDesc(UI.ER,F.erText())
     safeDesc(UI.Team,(R.Team.note~="" and R.Team.note or "—")..L("\nteam slot now: ","\nช่องทีมตอนนี้: ")..tostring(F.teamSlot(F.data())))
     safeDesc(UI.Claim,(S.AutoClaim and L("ON","เปิด") or L("Off","ปิด"))..L(" · claimed "," · เคลมไป ")..R.Claim.n..(R.Claim.note~="" and ("\n"..R.Claim.note) or ""))
@@ -2833,6 +3124,13 @@ do
     listen("Battle",function(kind,p) local ok,e=pcall(F.onBattle,kind,p); if not ok then R.LastError="event "..tostring(kind)..": "..tostring(e) end end)
     listen("Data",function(p) if type(p)=="table" then R.Data=p; R.Team.kept=nil end end)
     listen("TeamSlot",function(p) if type(p)=="number" then R.Team.kept=p end end)
+    listen("Party",function(kind,p)
+        if kind=="closed" then R.Party=nil; R.Raid.hostAt=nil; R.Raid.joinedAt=nil
+        elseif type(p)=="table" then
+            R.Party=p
+            if p.state~="lobby" then R.Raid.hostAt=nil; R.Raid.joinedAt=nil end
+        end
+    end)
 end
 if S.UIStart=="Hidden" then pcall(function() Window:SetVisible(false) end) end
 if S.Rerun then
@@ -2884,12 +3182,26 @@ task.spawn(function()
         job("WB view",F.wbViewTick)
         job("Bags",F.bagTick)
         job("Focus",F.focusTick)
-        job("Summon",F.sumTick)
         job("Claim",F.claimTick)
         job("Guild",F.guildTick)
+        job("Retry",F.retryTick)
+        job("Best team",F.bestTick)
         job("Hook",F.hookTick)
         tick=tick+1
-        if tick%2==0 then pcall(F.refreshUI) end
+        if tick%4==0 then pcall(F.refreshUI) end
+        if tick%240==0 then pcall(F.prune) end
+        task.wait(.25)
+    end
+end)
+
+-- fast summon runs on its OWN thread (old-hub behaviour): the roll loop keeps a steady 0.25 s cadence and is
+-- never held back by the other jobs (Best team's team search, World Boss, etc.), so rolling stays as fast as the server allows.
+task.spawn(function()
+    while R.Run do
+        if R.Ready and clock()-R.StartAt>=3 then
+            local ok,e=pcall(F.sumTick)
+            if not ok then R.LastError="Summon: "..tostring(e) end
+        end
         task.wait(.25)
     end
 end)
