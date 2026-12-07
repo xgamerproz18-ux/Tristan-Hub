@@ -1,7 +1,8 @@
 --!nocheck
 -- Tristan Hub (RollBrawl)
 -- Game: RollBrawl, PlaceId 127888232241302, Universe 10774764208. Built from dump ShiroNekoDump_127888232241302_20261205_185958.
--- Version: 1.4.1 (Fast summon runs on its own thread again, so rolling is never slowed by the other jobs; a floating button that opens AND closes the UI, drag to move).
+-- Version: 1.4.2 (Anti-AFK: keeps the session from being disconnected after ~20 min of no input).
+--   1.4.1: (Fast summon runs on its own thread again, so rolling is never slowed by the other jobs; a floating button that opens AND closes the UI, drag to move).
 --   1.4.0: (Auto best team by the game's own power).
 --   1.3.1: (long runs: jobs inline in one thread, no Client.* requires, expired entries pruned, memory on Home).
 --   1.3.0: (raid party: host / join / pet vote; knocked out: TRY AGAIN).
@@ -37,7 +38,7 @@
 -- switches that spend (Auto summon) are never saved ON, webhook links never in code.
 
 (function()
-local VERSION="1.4.1"
+local VERSION="1.4.2"
 local ENV=(type(getgenv)=="function" and getgenv()) or _G
 if type(ENV.TristanRB)=="table" and type(ENV.TristanRB.Stop)=="function" then pcall(ENV.TristanRB.Stop) end
 local HUB={}
@@ -3131,6 +3132,22 @@ do
             if p.state~="lobby" then R.Raid.hostAt=nil; R.Raid.joinedAt=nil end
         end
     end)
+end
+
+-- anti-AFK: Roblox disconnects a player who gives no input for ~20 min ("ใช้ไปสักพักแล้วเด้งหลุด, ต้องรันใหม่").
+-- The hub plays on its own with no real input, so it was getting kicked. LP.Idled fires when Roblox is about to
+-- disconnect; VirtualUser resets the idle timer so the session stays connected while the hub runs.
+do
+    local okVU,VU=pcall(function() return game:GetService("VirtualUser") end)
+    if okVU and VU then
+        local ok,c=pcall(function()
+            return LP.Idled:Connect(function()
+                if not R.Run then return end
+                pcall(function() VU:CaptureController(); VU:ClickButton2(Vector2.new()) end)
+            end)
+        end)
+        if ok and c then R.Conns[#R.Conns+1]=c end
+    end
 end
 if S.UIStart=="Hidden" then pcall(function() Window:SetVisible(false) end) end
 if S.Rerun then
