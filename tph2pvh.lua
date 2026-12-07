@@ -1,7 +1,7 @@
 --!nocheck
 -- Tristan Hub (RollBrawl)
 -- Game: RollBrawl, PlaceId 127888232241302, Universe 10774764208. Built from dump ShiroNekoDump_127888232241302_20261205_185958.
--- Version: 1.4.6 (Anti-AFK also does a tiny character jump every 60 s, to beat an AFK kick the game may base on movement, not the mouse.)
+-- Version: 1.4.7 (Anti-AFK uses clicks instead of a jump: VirtualUser left+right clicks plus a VirtualInputManager mouse-move, a lower-level input path.)
 --   1.4.5: (Anti-AFK now also nudges every 60 s, not only on the Idled event, so the ~15-20 min idle disconnect is actually prevented.)
 --   1.4.4: (Worker supervisor: the main loop is crash-wrapped with a heartbeat, and if it ever stops while the game is still up it is restarted - recovers "only the script stopped". Cannot help if the executor unloads the whole script.)
 --   1.4.3: (Anti-AFK is now a switch in Settings > System, on by default; keeps the session from being disconnected after ~20 min of no input).
@@ -42,7 +42,7 @@
 -- switches that spend (Auto summon) are never saved ON, webhook links never in code.
 
 (function()
-local VERSION="1.4.6"
+local VERSION="1.4.7"
 local ENV=(type(getgenv)=="function" and getgenv()) or _G
 if type(ENV.TristanRB)=="table" and type(ENV.TristanRB.Stop)=="function" then pcall(ENV.TristanRB.Stop) end
 local HUB={}
@@ -3155,15 +3155,14 @@ end
 do
     local okVU,VU=pcall(function() return game:GetService("VirtualUser") end)
     if okVU and VU then
+        local VIM=nil; pcall(function() VIM=game:GetService("VirtualInputManager") end)
         local function nudge()
-            -- 1) reset Roblox's own idle timer (works on PC; flaky on some mobile executors)
-            pcall(function() VU:CaptureController(); VU:ClickButton2(Vector2.new()) end)
-            -- 2) many games (incl. this one, likely) count AFK by the character moving, not by the mouse, so also do a
-            --    tiny harmless jump. This resets a movement/activity-based AFK kick that VirtualUser does not satisfy.
-            pcall(function()
-                local hum=LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
-                if hum and hum.Health>0 then hum.Jump=true end
-            end)
+            -- click-based anti-AFK. VirtualUser's CaptureController detaches from the game first, so these left/right
+            -- clicks register as input but never press a game button.
+            pcall(function() VU:CaptureController(); VU:ClickButton1(Vector2.new()); VU:ClickButton2(Vector2.new()) end)
+            -- VirtualInputManager is a lower-level input path that resets AFK on games that ignore VirtualUser. Use a
+            -- mouse-move (not a button) so it can never hit a game button by accident.
+            if VIM then pcall(function() VIM:SendMouseMoveEvent(10,10,game) end) end
         end
         local ok,c=pcall(function()
             return LP.Idled:Connect(function()
