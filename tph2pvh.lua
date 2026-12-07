@@ -1,7 +1,8 @@
 --!nocheck
 -- Tristan Hub (RollBrawl)
 -- Game: RollBrawl, PlaceId 127888232241302, Universe 10774764208. Built from dump ShiroNekoDump_127888232241302_20261205_185958.
--- Version: 1.4.3 (Window survives the game's anti-cheat: random GUI name, protect_gui/gethui, and a watchdog that re-parents it if it is unparented, so the UI no longer vanishes mid-session).
+-- Version: 1.4.4 (Self-heal: if the game removes the window it is put straight back, or the hub re-runs itself from its URL, so the UI never stays gone and needs no manual re-run).
+--   1.4.3: (Window survives the game's anti-cheat: random GUI name, protect_gui/gethui, and a watchdog that re-parents it if it is unparented, so the UI no longer vanishes mid-session).
 --   1.4.2: (Anti-AFK: keeps the session from being disconnected after ~20 min of no input).
 --   1.4.1: (Fast summon runs on its own thread again, so rolling is never slowed by the other jobs; a floating button that opens AND closes the UI, drag to move).
 --   1.4.0: (Auto best team by the game's own power).
@@ -39,7 +40,9 @@
 -- switches that spend (Auto summon) are never saved ON, webhook links never in code.
 
 (function()
-local VERSION="1.4.3"
+local VERSION="1.4.4"
+-- where this hub loads from: used only by the self-heal watchdog to re-run itself if the game wipes the window.
+local SELF_URL="https://raw.githubusercontent.com/xgamerproz18-ux/Tristan-Hub/master/tph2pvh.lua"
 local ENV=(type(getgenv)=="function" and getgenv()) or _G
 if type(ENV.TristanRB)=="table" and type(ENV.TristanRB.Stop)=="function" then pcall(ENV.TristanRB.Stop) end
 local HUB={}
@@ -3245,6 +3248,43 @@ task.spawn(function()
             if not ok then R.LastError="Summon: "..tostring(e) end
         end
         task.wait(.25)
+    end
+end)
+
+-- self-heal: some games Destroy() a foreign ScreenGui, so the window vanished and had to be re-run by hand
+-- ("UI หายแต่ยังอยู่ในเกม, ต้องรันใหม่"). This thread watches the window: if it is only unparented it puts it back
+-- (cheap, no network); if it was really destroyed it re-runs the hub from SELF_URL so the user never has to.
+-- Guard: at least 8 s between re-runs, and only while this instance is still R.Run. A fresh run stops this one via
+-- ENV.TristanRB.Stop, which ends this loop. If gethui/protect_gui keeps the window safe, this never fires.
+task.spawn(function()
+    local lastHeal=0
+    task.wait(6) -- let the first build settle
+    while R.Run do
+        task.wait(2)
+        if not R.Run then break end
+        local g=Window and Window.Gui
+        local alive=false
+        pcall(function() alive = g~=nil and g:IsDescendantOf(game) end)
+        if not alive then
+            local back=false
+            pcall(function()
+                if g and g.Parent==nil then
+                    g.Parent=(type(gethui)=="function" and gethui()) or game:GetService("CoreGui") or LP:FindFirstChild("PlayerGui")
+                    back = g:IsDescendantOf(game)
+                end
+            end)
+            if not back and clock()-lastHeal>8 and type(SELF_URL)=="string" and SELF_URL~="" then
+                lastHeal=clock()
+                R.LastError=L("window was removed by the game; reloading","หน้าต่างถูกเกมลบ กำลังโหลดใหม่")
+                task.spawn(function()
+                    local ok,src=pcall(function() return game:HttpGet(SELF_URL) end)
+                    if ok and type(src)=="string" and #src>2000 and type(loadstring)=="function" then
+                        local f=loadstring(src)
+                        if f then pcall(f) end -- the new run calls ENV.TristanRB.Stop on this one, ending every loop here
+                    end
+                end)
+            end
+        end
     end
 end)
 end)()
