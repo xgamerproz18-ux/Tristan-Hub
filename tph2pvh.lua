@@ -1,7 +1,8 @@
 --!nocheck
 -- Tristan Hub (RollBrawl)
 -- Game: RollBrawl, PlaceId 127888232241302, Universe 10774764208. Built from dump ShiroNekoDump_127888232241302_20261205_185958.
--- Version: 1.4.4 (Worker supervisor: the main loop is crash-wrapped with a heartbeat, and if it ever stops while the game is still up it is restarted - recovers "only the script stopped". Cannot help if the executor unloads the whole script.)
+-- Version: 1.4.5 (Anti-AFK now also nudges every 60 s, not only on the Idled event, so the ~15-20 min idle disconnect is actually prevented.)
+--   1.4.4: (Worker supervisor: the main loop is crash-wrapped with a heartbeat, and if it ever stops while the game is still up it is restarted - recovers "only the script stopped". Cannot help if the executor unloads the whole script.)
 --   1.4.3: (Anti-AFK is now a switch in Settings > System, on by default; keeps the session from being disconnected after ~20 min of no input).
 --   1.4.2: (Anti-AFK: keeps the session from being disconnected after ~20 min of no input).
 --   1.4.1: (fast summon: OFF always works, waits for the gems to change, pauses when the game lags, extra gap).
@@ -40,7 +41,7 @@
 -- switches that spend (Auto summon) are never saved ON, webhook links never in code.
 
 (function()
-local VERSION="1.4.4"
+local VERSION="1.4.5"
 local ENV=(type(getgenv)=="function" and getgenv()) or _G
 if type(ENV.TristanRB)=="table" and type(ENV.TristanRB.Stop)=="function" then pcall(ENV.TristanRB.Stop) end
 local HUB={}
@@ -3146,19 +3147,29 @@ do
     end)
 end
 
--- anti-AFK: Roblox disconnects a player who gives no input for ~20 min ("ใช้ไปสักพักแล้วเด้งหลุด, ต้องรันใหม่").
--- The hub plays on its own with no real input, so it was getting kicked. LP.Idled fires when Roblox is about to
--- disconnect; VirtualUser resets the idle timer so the session stays connected while the hub runs.
+-- anti-AFK: Roblox disconnects a player who gives no input for ~20 min, so after ~15-20 min the session dropped and the
+-- script with it ("ประมาณ 15-20 นาทีมันจะดับ; ถ้ายังกดที่เกมอยู่ไม่ดับ"). The hub plays on its own with no real input.
+-- Two layers: reset the timer the instant Roblox warns (LP.Idled), AND nudge every 60 s so the timer never reaches it
+-- (the proactive loop works even if the Idled event never arrives, which is why the old Idled-only version failed).
 do
     local okVU,VU=pcall(function() return game:GetService("VirtualUser") end)
     if okVU and VU then
+        local function nudge()
+            pcall(function() VU:CaptureController(); VU:ClickButton2(Vector2.new()) end)
+        end
         local ok,c=pcall(function()
             return LP.Idled:Connect(function()
                 if not R.Run or not S.AntiAFK then return end -- the switch in Settings > System turns this on/off live
-                pcall(function() VU:CaptureController(); VU:ClickButton2(Vector2.new()) end)
+                nudge()
             end)
         end)
         if ok and c then R.Conns[#R.Conns+1]=c end
+        task.spawn(function()
+            while R.Run do
+                task.wait(60)
+                if R.Run and S.AntiAFK then nudge() end
+            end
+        end)
     end
 end
 if S.UIStart=="Hidden" then pcall(function() Window:SetVisible(false) end) end
