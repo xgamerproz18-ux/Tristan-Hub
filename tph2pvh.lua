@@ -1,7 +1,8 @@
 --!nocheck
 -- Tristan Hub (RollBrawl)
 -- Game: RollBrawl, PlaceId 127888232241302, Universe 10774764208. Built from dump ShiroNekoDump_127888232241302_20261205_185958.
--- Version: 1.4.2 (Anti-AFK: keeps the session from being disconnected after ~20 min of no input).
+-- Version: 1.4.3 (Anti-AFK is now a switch in Settings > System, on by default; keeps the session from being disconnected after ~20 min of no input).
+--   1.4.2: (Anti-AFK: keeps the session from being disconnected after ~20 min of no input).
 --   1.4.1: (fast summon: OFF always works, waits for the gems to change, pauses when the game lags, extra gap).
 --   1.4.0: (Auto best team by the game's own power).
 --   1.3.1: (long runs: jobs inline in one thread, no Client.* requires, expired entries pruned, memory on Home).
@@ -38,7 +39,7 @@
 -- switches that spend (Auto summon) are never saved ON, webhook links never in code.
 
 (function()
-local VERSION="1.4.2"
+local VERSION="1.4.3"
 local ENV=(type(getgenv)=="function" and getgenv()) or _G
 if type(ENV.TristanRB)=="table" and type(ENV.TristanRB.Stop)=="function" then pcall(ENV.TristanRB.Stop) end
 local HUB={}
@@ -68,7 +69,7 @@ local function oneOf(v,list,def) for _,x in ipairs(list) do if v==x then return 
 
 -- ===================== config =====================
 local D={
-    Lang="TH", MenuKey="RightControl", UIStart="Open", Rerun=true,
+    Lang="TH", MenuKey="RightControl", UIStart="Open", Rerun=true, AntiAFK=true,
     AutoWB=false, WBAgain=true, WBLeaveStory=true, WBBags=false, WBDelay=2,
     AutoRush=false, RushId="bijuu", RushBank=0, RushLeaveStory=true, RushDelay=2,
     AutoStory=false, StoryPick="Continue", StoryStage="1-1", StoryDiff=1, StoryAfter="Next", StoryLeaveWait=120,
@@ -258,6 +259,7 @@ local TH={
     ["Fights the guild boss while you have attempts today (from Infinite). Presses TRY AGAIN while attempts are left."]="ตีบอสกิลด์จนหมดสิทธิ์วันนี้ (เริ่มจากโหมด Infinite) กด TRY AGAIN ต่อจนสิทธิ์หมด",
     ["Leave Story / Raid for the guild boss"]="ออกจากเนื้อเรื่อง/เรดไปตีบอสกิลด์",["Team for Guild boss"]="ทีมสำหรับบอสกิลด์",
     ["Open / close key"]="ปุ่มเปิด/ปิดหน้าต่าง",["Stop All & Close"]="หยุดทุกอย่างและปิดฮับ",
+    ["Anti-AFK"]="กันหลุด AFK",["Stops the game from kicking you for being idle while the hub plays on its own. Best left on."]="กันเกมเตะเพราะอยู่เฉยๆ ขณะที่ฮับเล่นให้เอง แนะนำให้เปิดไว้",
     ["Event inspector"]="ตัวตรวจ event",["Start recording (120 s)"]="เริ่มบันทึก (120 วิ)",["Stop and save"]="หยุดและบันทึก",
     ["Records only the names of the game's battle events and their fields for 120 s (max 300) into a file. Sends nothing to the game. Use it while you play the mode named in the MD as unknown."]="บันทึกแค่ชื่อ event การต่อสู้และชื่อช่องข้อมูล 120 วิ (สูงสุด 300) ลงไฟล์ ไม่ส่งอะไรให้เกม ใช้ตอนเล่นโหมดที่ MD บอกว่ายังไม่รู้",["Send to Discord"]="ส่งเข้า Discord",
     ["Discord webhook link"]="ลิงก์ Discord webhook",["Ping user ID"]="ไอดีที่จะ ping",
@@ -3034,6 +3036,7 @@ buildCard(tSet,"Settings",function()
         if not guard() or type(v)~="string" then return end
         S.MenuKey=v; pcall(function() Window:SetToggleKey(Enum.KeyCode[v]) end); save()
     end})
+    tog(s,"AntiAFK","Anti-AFK","Stops the game from kicking you for being idle while the hub plays on its own. Best left on.")
     tog(s,"Rerun","Re-run after teleport","Runs the hub again after the game rejoins you (AFK rejoin). Needs the script saved as the file named on the button below.")
     s:Paragraph({Title=SELF_FILE,Desc=L("Save the script under this name in your executor's workspace folder.","เซฟสคริปต์เป็นไฟล์ชื่อนี้ในโฟลเดอร์ workspace ของตัวรัน")})
     s:Button({Title=T("Save config now"),Callback=function() writeConfig(); HUB.notify("Tristan",L("saved","บันทึกแล้ว")) end})
@@ -3150,7 +3153,7 @@ do
     if okVU and VU then
         local ok,c=pcall(function()
             return LP.Idled:Connect(function()
-                if not R.Run then return end
+                if not R.Run or not S.AntiAFK then return end -- the switch in Settings > System turns this on/off live
                 pcall(function() VU:CaptureController(); VU:ClickButton2(Vector2.new()) end)
             end)
         end)
