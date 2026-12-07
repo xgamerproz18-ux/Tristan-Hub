@@ -1,7 +1,8 @@
 --!nocheck
 -- Tristan Hub (RollBrawl)
 -- Game: RollBrawl, PlaceId 127888232241302, Universe 10774764208. Built from dump ShiroNekoDump_127888232241302_20261205_185958.
--- Version: 1.4.3 (Anti-AFK is now a switch in Settings > System, on by default; keeps the session from being disconnected after ~20 min of no input).
+-- Version: 1.4.4 (Worker supervisor: the main loop is crash-wrapped with a heartbeat, and if it ever stops while the game is still up it is restarted - recovers "only the script stopped". Cannot help if the executor unloads the whole script.)
+--   1.4.3: (Anti-AFK is now a switch in Settings > System, on by default; keeps the session from being disconnected after ~20 min of no input).
 --   1.4.2: (Anti-AFK: keeps the session from being disconnected after ~20 min of no input).
 --   1.4.1: (fast summon: OFF always works, waits for the gems to change, pauses when the game lags, extra gap).
 --   1.4.0: (Auto best team by the game's own power).
@@ -39,7 +40,7 @@
 -- switches that spend (Auto summon) are never saved ON, webhook links never in code.
 
 (function()
-local VERSION="1.4.3"
+local VERSION="1.4.4"
 local ENV=(type(getgenv)=="function" and getgenv()) or _G
 if type(ENV.TristanRB)=="table" and type(ENV.TristanRB.Stop)=="function" then pcall(ENV.TristanRB.Stop) end
 local HUB={}
@@ -3202,28 +3203,51 @@ task.spawn(function()
     print("[Tristan] RollBrawl hub v"..VERSION.." ready"..(#R.ModFail>0 and (" (modules missing: "..table.concat(R.ModFail,", ")..")") or ""))
 end)
 
--- worker: 4 jobs per second; the window text twice a second
-task.spawn(function()
-    local tick=0
+-- worker: 4 jobs per second; the window text twice a second.
+-- v1.4.4: the whole tick is wrapped in pcall so one bad tick can never kill the loop, it writes a heartbeat (R.Beat)
+-- that the supervisor below watches, and a generation token (R.WorkerGen) makes sure only the newest loop runs.
+local workerTick=0
+R.WorkerGen=0
+local function workerLoop()
+    R.WorkerGen=R.WorkerGen+1
+    local myGen=R.WorkerGen
     local last=clock()
-    while R.Run do
-        local now_c=clock()
-        if now_c-last>1.25 then R.LagUntil=now_c+10; R.LagGap=now_c-last end -- the worker should come back every 0.25 s
-        last=now_c
-        job("Mode",F.modeTick)
-        job("WB view",F.wbViewTick)
-        job("Bags",F.bagTick)
-        job("Focus",F.focusTick)
-        job("Summon",F.sumTick)
-        job("Claim",F.claimTick)
-        job("Guild",F.guildTick)
-        job("Retry",F.retryTick)
-        job("Best team",F.bestTick)
-        job("Hook",F.hookTick)
-        tick=tick+1
-        if tick%4==0 then pcall(F.refreshUI) end
-        if tick%240==0 then pcall(F.prune) end
+    while R.Run and myGen==R.WorkerGen do
+        R.Beat=clock()
+        local ok,err=pcall(function()
+            local now_c=clock()
+            if now_c-last>1.25 then R.LagUntil=now_c+10; R.LagGap=now_c-last end -- the worker should come back every 0.25 s
+            last=now_c
+            job("Mode",F.modeTick)
+            job("WB view",F.wbViewTick)
+            job("Bags",F.bagTick)
+            job("Focus",F.focusTick)
+            job("Summon",F.sumTick)
+            job("Claim",F.claimTick)
+            job("Guild",F.guildTick)
+            job("Retry",F.retryTick)
+            job("Best team",F.bestTick)
+            job("Hook",F.hookTick)
+            workerTick=workerTick+1
+            if workerTick%4==0 then pcall(F.refreshUI) end
+            if workerTick%240==0 then pcall(F.prune) end
+        end)
+        if not ok then R.LastError="worker: "..tostring(err) end
         task.wait(.25)
+    end
+end
+task.spawn(workerLoop)
+
+-- supervisor: if the worker stops writing its heartbeat (an error killed the thread, or the executor paused it) while
+-- the hub is still alive, start it again. This recovers the "only our script stopped, the game is still fine" case.
+-- NOTE: if the executor unloads the whole script, this thread dies too and cannot help - use the executor's Auto-Execute.
+task.spawn(function()
+    while R.Run do
+        task.wait(3)
+        if R.Run and R.Ready and R.Beat and (clock()-R.Beat)>5 then
+            R.LastError=L("the worker had stopped; restarted it","worker หยุดไป เริ่มใหม่ให้แล้ว")
+            task.spawn(workerLoop)
+        end
     end
 end)
 end)()
