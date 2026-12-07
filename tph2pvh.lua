@@ -1,10 +1,7 @@
 --!nocheck
 -- Tristan Hub (RollBrawl)
 -- Game: RollBrawl, PlaceId 127888232241302, Universe 10774764208. Built from dump ShiroNekoDump_127888232241302_20261205_185958.
--- Version: 1.4.4 (Self-heal: if the game removes the window it is put straight back, or the hub re-runs itself from its URL, so the UI never stays gone and needs no manual re-run).
---   1.4.3: (Window survives the game's anti-cheat: random GUI name, protect_gui/gethui, and a watchdog that re-parents it if it is unparented, so the UI no longer vanishes mid-session).
---   1.4.2: (Anti-AFK: keeps the session from being disconnected after ~20 min of no input).
---   1.4.1: (Fast summon runs on its own thread again, so rolling is never slowed by the other jobs; a floating button that opens AND closes the UI, drag to move).
+-- Version: 1.4.1 (fast summon: OFF always works, waits for the gems to change, pauses when the game lags, extra gap).
 --   1.4.0: (Auto best team by the game's own power).
 --   1.3.1: (long runs: jobs inline in one thread, no Client.* requires, expired entries pruned, memory on Home).
 --   1.3.0: (raid party: host / join / pet vote; knocked out: TRY AGAIN).
@@ -40,9 +37,7 @@
 -- switches that spend (Auto summon) are never saved ON, webhook links never in code.
 
 (function()
-local VERSION="1.4.4"
--- where this hub loads from: used only by the self-heal watchdog to re-run itself if the game wipes the window.
-local SELF_URL="https://raw.githubusercontent.com/xgamerproz18-ux/Tristan-Hub/master/tph2pvh.lua"
+local VERSION="1.4.1"
 local ENV=(type(getgenv)=="function" and getgenv()) or _G
 if type(ENV.TristanRB)=="table" and type(ENV.TristanRB.Stop)=="function" then pcall(ENV.TristanRB.Stop) end
 local HUB={}
@@ -86,6 +81,7 @@ local D={
     AutoClaim=false, AutoGuild=false, AutoGBoss=false, GBLeave=true, TeamGBoss=0, GBDelay=2,
     Schema=2,
     HookOn=false, Webhook="", HookPing="", HookSumAt="Mythic", HookWB=true, HookRush=true, HookRaid=true, HookER=false,
+    SumGap=1.5,
     AutoSummon=false, SumBanner="", SumCount=50, SumTier="normal", SumKeep=0, SumStopAt="Mythic", SumStopChars={}, SumMax=0,
     Folded={},
 }
@@ -107,6 +103,7 @@ local function loadcfg()
     c.StoryLeaveWait=clamp(c.StoryLeaveWait,20,600)
     c.SumCount=oneOf(c.SumCount,{1,10,50},50)
     c.SumTier=oneOf(c.SumTier,{"normal","gold","diamond"},"normal")
+    c.SumGap=clamp(c.SumGap,0,10)
     c.SumKeep=math.floor(clamp(c.SumKeep,0,1e12)); c.SumMax=math.floor(clamp(c.SumMax,0,100000))
     c.SumStopAt=oneOf(c.SumStopAt,{"Off","Epic","Legendary","Mythic","Secret"},"Mythic")
     c.HookSumAt=oneOf(c.HookSumAt,{"Off","Epic","Legendary","Mythic","Secret"},"Mythic")
@@ -242,6 +239,8 @@ local TH={
     ["Rewards"]="รางวัล",["Auto claim rewards"]="เคลมรางวัลอัตโนมัติ",
     ["Claims the daily login reward, finished quests, the quest bonus and milestones when the game shows them ready."]="เคลมรางวัลล็อกอินรายวัน เควสที่เสร็จ โบนัสเควส และ milestone เมื่อเกมขึ้นว่าพร้อม",
     ["Webhook"]="Webhook",["Guild"]="กิลด์",
+    ["Extra wait between summons (s)"]="รอเพิ่มระหว่างการสุ่ม (วิ)",
+    ["The server takes one summon per 1 s (x50: 2 s). This adds time on top, so the game is not flooded with updates."]="เซิร์ฟรับสุ่มได้ 1 ครั้งต่อ 1 วิ (x50: 2 วิ) ค่านี้รอเพิ่มจากนั้น เกมจะได้ไม่อัปเดตถี่จนค้าง",
     ["Best team"]="ทีมที่ดีที่สุด",["Auto best team"]="ใส่ทีมที่ดีที่สุดอัตโนมัติ",
     ["Every minute, works out your strongest team with the game's own power number (team auras included) and puts it on while you are in Infinite mode. Changing the team restarts the wave. It changes the team slot in use."]="ทุก 1 นาที คำนวณทีมที่แรงที่สุดด้วยค่าพลังของเกมเอง (รวมออร่าทีม) แล้วใส่ให้ตอนอยู่โหมด Infinite เปลี่ยนทีมแล้วเกมจะเริ่มเวฟใหม่ และจะแก้ทีมในช่องที่ใช้อยู่",
     ["Swap only when stronger by (%)"]="เปลี่ยนเมื่อแรงกว่าอย่างน้อย (%)",["Put the best team on now"]="ใส่ทีมที่ดีที่สุดตอนนี้",
@@ -1011,6 +1010,7 @@ function F.sumTick()
             F.sumStop(msg~="" and msg or L("the game refused","เกมไม่รับ")); return
         end
         M.tooFast=0; M.n=M.n+1
+        if M.gemsAtSend then M.checkGems=M.gemsAtSend; M.checkAt=clock() end
         local hit=F.sumResults(r.results)
         M.note=L("request ","ครั้งที่ ")..M.n..L(" done"," สำเร็จ")
         if hit then F.sumStop(L("got ","ได้ ")..F.charName(hit).." ("..tostring(RANK_NAME[F.rank(hit)] or "?")..")"); return end
@@ -1021,9 +1021,20 @@ function F.sumTick()
     if R.Inv.roll then return end
     local c=clock()
     if c<M.next then return end
+    if c<(R.LagUntil or 0) then M.note=L("the game is lagging, summon paused","เกมแลคอยู่ พักการสุ่มไว้ก่อน"); return end
     local d=F.data()
     if type(d)~="table" then M.note=L("waiting for game data","รอข้อมูลจากเกม"); return end
     if not G.Defs then F.sumStop(L("game modules not readable","อ่านโมดูลเกมไม่ได้")); return end
+    -- v1.4.1: the next summon only after the game's data shows the gems of the last one spent (at most 3 s)
+    if M.checkGems then
+        local now_g=tonumber(d.gems) or 0
+        if now_g<M.checkGems then M.checkGems=nil; M.noDrop=0
+        elseif c-M.checkAt<3 then M.note=L("waiting for the game to show the result","รอเกมอัปเดตผลการสุ่ม"); return
+        else
+            M.checkGems=nil; M.noDrop=(M.noDrop or 0)+1
+            if M.noDrop>=2 then F.sumStop(L("the game's gems did not change after 2 summons (unconfirmed) - stopped to be safe","เพชรในเกมไม่เปลี่ยนหลังสุ่ม 2 ครั้ง (ยังไม่ยืนยัน) หยุดไว้ก่อนเพื่อความปลอดภัย")); return end
+        end
+    end
     local count=S.SumCount
     local cost=F.sumCost(d,count)
     local gems=tonumber(d.gems) or 0
@@ -1033,7 +1044,8 @@ function F.sumTick()
     local banner=S.SumBanner~="" and S.SumBanner or nil
     local featured=nil
     if banner==nil then featured=F.featured() end
-    M.next=c+F.sumWait(count)+.12
+    M.next=c+F.sumWait(count)+.12+S.SumGap
+    M.gemsAtSend=gems
     F.invoke("roll","Roll","pull",count,banner,nil,featured,S.SumTier)
 end
 function F.freeSummon()
@@ -1331,7 +1343,12 @@ function F.sumText()
     local parts={}
     for i=6,2,-1 do if (M.got[i] or 0)>0 then parts[#parts+1]=RANK_NAME[i].." "..M.got[i] end end
     if #parts>0 then t=t.."\n"..table.concat(parts,"  ") end
-    if d then t=t.."\n"..L("gems: ","เพชร: ")..F.fmt(d.gems)..L(" · cost "," · ราคา ")..F.fmt(F.sumCost(d,S.SumCount)) end
+    if d then
+        t=t.."\n"..L("gems: ","เพชร: ")..F.fmt(d.gems)..L(" · cost "," · ราคา ")..F.fmt(F.sumCost(d,S.SumCount))
+        local n=0
+        if type(d.owned)=="table" then for _ in pairs(d.owned) do n=n+1 end end
+        t=t..L(" · champions owned "," · ตัวที่มี ")..n
+    end
     if M.note~="" then t=t.."\n"..M.note end
     return t
 end
@@ -1619,38 +1636,14 @@ local function NekoUILib(deps)
     function Lib:CreateWindow(opts)
         local W: any={_conns={},_tabs={},_cats={},_search={},_inbox={},_unread=0,_visible=true,_key=Enum.KeyCode.LeftControl}
         Lib._windows[#Lib._windows+1]=W
-        -- A protected, hard-to-find home for the window so the game can't wipe it ("UI หายแต่ยังอยู่ในเกม, ต้องรันใหม่"):
-        -- a random name and no tell-tale attribute (a game that scans PlayerGui for known hub GUIs can't match it),
-        -- gethui / protect_gui where the executor has them, then CoreGui, then PlayerGui as a last resort.
-        local function hiddenParent()
-            local p=nil
-            pcall(function() if type(deps.gethui)=="function" then p=deps.gethui() end end)
-            if not p then pcall(function() if type(gethui)=="function" then p=gethui() end end) end
-            if not p then pcall(function() if type(get_hidden_gui)=="function" then p=get_hidden_gui() end end) end
-            if not p then pcall(function() p=game:GetService("CoreGui") end) end
-            return p
-        end
-        local hidename=""; for _=1,12 do hidename=hidename..string.char(math.random(97,122)) end
-        local gui=new("ScreenGui",{Name=hidename,ResetOnSpawn=false,ZIndexBehavior=Enum.ZIndexBehavior.Sibling,IgnoreGuiInset=true,DisplayOrder=60})
-        local protect=(type(syn)=="table" and syn.protect_gui) or (type(protectgui)=="function" and protectgui) or (type(protect_gui)=="function" and protect_gui)
-        pcall(function() if protect then protect(gui) end end)
-        local ok=pcall(function() gui.Parent=hiddenParent() end)
+        local parent=nil
+        pcall(function() if type(deps.gethui)=="function" then parent=deps.gethui() end end)
+        if not parent then pcall(function() parent=game:GetService("CoreGui") end) end
+        local gui=new("ScreenGui",{Name="TristanHub",ResetOnSpawn=false,ZIndexBehavior=Enum.ZIndexBehavior.Sibling,IgnoreGuiInset=true,DisplayOrder=60})
+        pcall(function() gui:SetAttribute("TristanHub",true) end)
+        local ok=pcall(function() gui.Parent=parent end)
         if not ok or not gui.Parent then pcall(function() gui.Parent=deps.LP:WaitForChild("PlayerGui",5) end) end
         W.Gui=gui
-        -- watchdog: if the game's anti-cheat unparents the window, put it straight back (works unless it was Destroy()ed).
-        -- W._conns is disconnected first in W:Destroy(), so a real Stop never trips this.
-        do
-            local healing=false
-            local function rehome()
-                if healing or gui.Parent~=nil then return end
-                healing=true
-                task.defer(function()
-                    pcall(function() gui.Parent=hiddenParent() or deps.LP:FindFirstChild("PlayerGui") end)
-                    healing=false
-                end)
-            end
-            connect(W._conns,gui:GetPropertyChangedSignal("Parent"),rehome)
-        end
         local scale=new("UIScale",{Scale=1},gui)
         local userScale=1 -- v4.7.0 (VALEN "UI Scale")
         local function fit()
@@ -1681,10 +1674,10 @@ local function NekoUILib(deps)
         local mini,fab -- set below
         local function show(v)
             local was=main.Visible
-            W._visible=v; main.Visible=v; mini.Visible=false; fab.Visible=true -- fab stays on screen as the open/close button
+            W._visible=v; main.Visible=v; mini.Visible=false; fab.Visible=not v
             if v and not was then pop.Scale=.96; tween(pop,.2,{Scale=1}) end
         end
-        local function minimise() main.Visible=false; fab.Visible=true; mini.Visible=true; W._visible=false end
+        local function minimise() main.Visible=false; fab.Visible=false; mini.Visible=true; W._visible=false end
         -- v4.7.0 (VALEN "Background & backdrop"): falling snow / petals behind the cards, and a dark tint over the game behind the window.
         -- About 26 small frames moved 24 times a second, only while the window is open and a weather is chosen.
         do
@@ -1812,32 +1805,10 @@ local function NekoUILib(deps)
         label({Text="T",Font=FONTB,TextSize=14,TextColor3=Color3.new(1,1,1),TextXAlignment=Enum.TextXAlignment.Center,TextYAlignment=Enum.TextYAlignment.Center,Size=UDim2.fromScale(1,1),AutomaticSize=Enum.AutomaticSize.None},mlogo)
         local miniText=label({LayoutOrder=2,Text="Tristan",Font=FONTB,TextSize=12,Size=UDim2.fromOffset(0,38),AutomaticSize=Enum.AutomaticSize.X,TextWrapped=false,TextYAlignment=Enum.TextYAlignment.Center},mini)
         local mexp=new("TextButton",{LayoutOrder=3,Size=UDim2.fromOffset(26,26),BackgroundColor3=C.card2,Text="+",Font=FONTB,TextSize=16,TextColor3=C.sub,BorderSizePixel=0},mini); corner(mexp,7)
-        fab=new("TextButton",{Name="Open",Visible=true,Size=UDim2.fromOffset(42,42),Position=UDim2.new(0,14,.5,0),AnchorPoint=Vector2.new(0,.5),BackgroundColor3=Lib.Accent,Text="T",Font=FONTB,TextSize=18,TextColor3=Color3.new(1,1,1),BorderSizePixel=0,ZIndex=50},gui)
+        fab=new("TextButton",{Name="Open",Visible=false,Size=UDim2.fromOffset(42,42),Position=UDim2.new(0,14,.5,0),AnchorPoint=Vector2.new(0,.5),BackgroundColor3=Lib.Accent,Text="T",Font=FONTB,TextSize=18,TextColor3=Color3.new(1,1,1),BorderSizePixel=0},gui)
         corner(fab); paint(function() fab.BackgroundColor3=Lib.Accent end)
         onClick(W._conns,mexp,function() show(true) end)
-        -- fab: a floating button, always on screen, that opens AND closes the UI (so it works with no keyboard, e.g. on touch). Drag to move; a tap toggles.
-        do
-            local function toggle() if mini.Visible or not W._visible then show(true) else show(false) end end
-            local dragging,moved,startIn,startPos=false,false,nil,nil
-            connect(W._conns,fab.InputBegan,function(i)
-                if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then
-                    dragging=true; moved=false; startIn=i.Position; startPos=fab.Position
-                end
-            end)
-            connect(W._conns,UIS.InputChanged,function(i)
-                if dragging and (i.UserInputType==Enum.UserInputType.MouseMovement or i.UserInputType==Enum.UserInputType.Touch) then
-                    local d=i.Position-startIn
-                    if math.abs(d.X)+math.abs(d.Y)>6 then moved=true end
-                    fab.Position=UDim2.new(0,startPos.X.Offset+d.X,startPos.Y.Scale,startPos.Y.Offset+d.Y)
-                end
-            end)
-            connect(W._conns,UIS.InputEnded,function(i)
-                if dragging and (i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch) then
-                    dragging=false
-                    if not moved then toggle() end
-                end
-            end)
-        end
+        onClick(W._conns,fab,function() show(true) end)
 
         -- ---------- tooltip: the description of a control, next to the pointer after 0.25 s ----------
         local tipBox=new("Frame",{Name="Tooltip",Visible=false,Size=UDim2.fromOffset(270,0),AutomaticSize=Enum.AutomaticSize.Y,BackgroundColor3=C.card2,BorderSizePixel=0,ZIndex=60},main)
@@ -2752,6 +2723,13 @@ local function tog(sec,key,title,desc,after)
     step("switch "..title)
     local el
     el=sec:Toggle({Title=T(title),Desc=T(desc),Value=S[key]==true,Callback=function(v)
+        -- v1.4.1: switching OFF always works (even while the hub is busy or still starting)
+        if v~=true and S[key]==true and R.UIBuilt and not R.Hydrating then
+            S[key]=false
+            if after then pcall(after,false) end
+            if R.Ready then save() end
+            return
+        end
         if not guard() then
             if el and R.UIBuilt and not R.Hydrating and not R.Ready and (v==true)~=(S[key]==true) then
                 R.Hydrating=true; pcall(function() el:Set(S[key]==true) end); R.Hydrating=false
@@ -3010,7 +2988,7 @@ buildCard(tSum,"Summon",function()
     local s=section(tSum,"Fast summon","Left")
     UI.SumToggle=tog(s,"AutoSummon","Fast summon","Summons straight away with no reveal animation, as fast as the server takes it (x50 every 2 s). Never saved ON.",function(v)
         local M=R.Sum
-        if v then M.n=0; M.tooFast=0; M.next=0; M.note=L("starting","กำลังเริ่ม") else M.on=false; M.note=L("turned off by you","คุณปิดเอง") end
+        if v then M.n=0; M.tooFast=0; M.next=0; M.noDrop=0; M.checkGems=nil; M.note=L("starting","กำลังเริ่ม") else M.on=false; M.note=L("turned off by you","คุณปิดเอง") end
     end)
     local function bannerItems()
         local items={{"",T("(standard)")}}
@@ -3019,6 +2997,7 @@ buildCard(tSum,"Summon",function()
     end
     UI.Banner=pick(s,"SumBanner","Banner","",bannerItems,false)
     pick(s,"SumCount","Pulls per request","",{{1,"x1"},{10,"x10"},{50,"x50"}},false)
+    slider(s,"SumGap","Extra wait between summons (s)","The server takes one summon per 1 s (x50: 2 s). This adds time on top, so the game is not flooded with updates.",0,10,0.5)
     pick(s,"SumTier","Luck","",{{"normal",T("normal")},{"gold",T("gold")},{"diamond",T("diamond")}},false)
     s:Input({Title=T("Keep gems"),Desc=T("Stops before gems would go under this number."),Value=tostring(S.SumKeep),Placeholder="0",Callback=function(v)
         if not guard() then return end
@@ -3161,22 +3140,6 @@ do
         end
     end)
 end
-
--- anti-AFK: Roblox disconnects a player who gives no input for ~20 min ("ใช้ไปสักพักแล้วเด้งหลุด, ต้องรันใหม่").
--- The hub plays on its own with no real input, so it was getting kicked. LP.Idled fires when Roblox is about to
--- disconnect; VirtualUser resets the idle timer so the session stays connected while the hub runs.
-do
-    local okVU,VU=pcall(function() return game:GetService("VirtualUser") end)
-    if okVU and VU then
-        local ok,c=pcall(function()
-            return LP.Idled:Connect(function()
-                if not R.Run then return end
-                pcall(function() VU:CaptureController(); VU:ClickButton2(Vector2.new()) end)
-            end)
-        end)
-        if ok and c then R.Conns[#R.Conns+1]=c end
-    end
-end
 if S.UIStart=="Hidden" then pcall(function() Window:SetVisible(false) end) end
 if S.Rerun then
     pcall(function()
@@ -3222,11 +3185,16 @@ end)
 -- worker: 4 jobs per second; the window text twice a second
 task.spawn(function()
     local tick=0
+    local last=clock()
     while R.Run do
+        local now_c=clock()
+        if now_c-last>1.25 then R.LagUntil=now_c+10; R.LagGap=now_c-last end -- the worker should come back every 0.25 s
+        last=now_c
         job("Mode",F.modeTick)
         job("WB view",F.wbViewTick)
         job("Bags",F.bagTick)
         job("Focus",F.focusTick)
+        job("Summon",F.sumTick)
         job("Claim",F.claimTick)
         job("Guild",F.guildTick)
         job("Retry",F.retryTick)
@@ -3236,55 +3204,6 @@ task.spawn(function()
         if tick%4==0 then pcall(F.refreshUI) end
         if tick%240==0 then pcall(F.prune) end
         task.wait(.25)
-    end
-end)
-
--- fast summon runs on its OWN thread (old-hub behaviour): the roll loop keeps a steady 0.25 s cadence and is
--- never held back by the other jobs (Best team's team search, World Boss, etc.), so rolling stays as fast as the server allows.
-task.spawn(function()
-    while R.Run do
-        if R.Ready and clock()-R.StartAt>=3 then
-            local ok,e=pcall(F.sumTick)
-            if not ok then R.LastError="Summon: "..tostring(e) end
-        end
-        task.wait(.25)
-    end
-end)
-
--- self-heal: some games Destroy() a foreign ScreenGui, so the window vanished and had to be re-run by hand
--- ("UI หายแต่ยังอยู่ในเกม, ต้องรันใหม่"). This thread watches the window: if it is only unparented it puts it back
--- (cheap, no network); if it was really destroyed it re-runs the hub from SELF_URL so the user never has to.
--- Guard: at least 8 s between re-runs, and only while this instance is still R.Run. A fresh run stops this one via
--- ENV.TristanRB.Stop, which ends this loop. If gethui/protect_gui keeps the window safe, this never fires.
-task.spawn(function()
-    local lastHeal=0
-    task.wait(6) -- let the first build settle
-    while R.Run do
-        task.wait(2)
-        if not R.Run then break end
-        local g=Window and Window.Gui
-        local alive=false
-        pcall(function() alive = g~=nil and g:IsDescendantOf(game) end)
-        if not alive then
-            local back=false
-            pcall(function()
-                if g and g.Parent==nil then
-                    g.Parent=(type(gethui)=="function" and gethui()) or game:GetService("CoreGui") or LP:FindFirstChild("PlayerGui")
-                    back = g:IsDescendantOf(game)
-                end
-            end)
-            if not back and clock()-lastHeal>8 and type(SELF_URL)=="string" and SELF_URL~="" then
-                lastHeal=clock()
-                R.LastError=L("window was removed by the game; reloading","หน้าต่างถูกเกมลบ กำลังโหลดใหม่")
-                task.spawn(function()
-                    local ok,src=pcall(function() return game:HttpGet(SELF_URL) end)
-                    if ok and type(src)=="string" and #src>2000 and type(loadstring)=="function" then
-                        local f=loadstring(src)
-                        if f then pcall(f) end -- the new run calls ENV.TristanRB.Stop on this one, ending every loop here
-                    end
-                end)
-            end
-        end
     end
 end)
 end)()
