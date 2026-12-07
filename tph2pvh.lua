@@ -1,7 +1,8 @@
 --!nocheck
 -- Tristan Hub (RollBrawl)
 -- Game: RollBrawl, PlaceId 127888232241302, Universe 10774764208. Built from dump ShiroNekoDump_127888232241302_20261205_185958.
--- Version: 1.4.5 (Anti-AFK now also nudges every 60 s, not only on the Idled event, so the ~15-20 min idle disconnect is actually prevented.)
+-- Version: 1.4.6 (Anti-AFK also does a tiny character jump every 60 s, to beat an AFK kick the game may base on movement, not the mouse.)
+--   1.4.5: (Anti-AFK now also nudges every 60 s, not only on the Idled event, so the ~15-20 min idle disconnect is actually prevented.)
 --   1.4.4: (Worker supervisor: the main loop is crash-wrapped with a heartbeat, and if it ever stops while the game is still up it is restarted - recovers "only the script stopped". Cannot help if the executor unloads the whole script.)
 --   1.4.3: (Anti-AFK is now a switch in Settings > System, on by default; keeps the session from being disconnected after ~20 min of no input).
 --   1.4.2: (Anti-AFK: keeps the session from being disconnected after ~20 min of no input).
@@ -41,7 +42,7 @@
 -- switches that spend (Auto summon) are never saved ON, webhook links never in code.
 
 (function()
-local VERSION="1.4.5"
+local VERSION="1.4.6"
 local ENV=(type(getgenv)=="function" and getgenv()) or _G
 if type(ENV.TristanRB)=="table" and type(ENV.TristanRB.Stop)=="function" then pcall(ENV.TristanRB.Stop) end
 local HUB={}
@@ -3155,7 +3156,14 @@ do
     local okVU,VU=pcall(function() return game:GetService("VirtualUser") end)
     if okVU and VU then
         local function nudge()
+            -- 1) reset Roblox's own idle timer (works on PC; flaky on some mobile executors)
             pcall(function() VU:CaptureController(); VU:ClickButton2(Vector2.new()) end)
+            -- 2) many games (incl. this one, likely) count AFK by the character moving, not by the mouse, so also do a
+            --    tiny harmless jump. This resets a movement/activity-based AFK kick that VirtualUser does not satisfy.
+            pcall(function()
+                local hum=LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+                if hum and hum.Health>0 then hum.Jump=true end
+            end)
         end
         local ok,c=pcall(function()
             return LP.Idled:Connect(function()
