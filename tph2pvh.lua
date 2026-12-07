@@ -1,7 +1,8 @@
 --!nocheck
 -- Tristan Hub (RollBrawl)
 -- Game: RollBrawl, PlaceId 127888232241302, Universe 10774764208. Built from dump ShiroNekoDump_127888232241302_20261205_185958.
--- Version: 1.4.2 (Anti-AFK: keeps the session from being disconnected after ~20 min of no input).
+-- Version: 1.4.3 (Window survives the game's anti-cheat: random GUI name, protect_gui/gethui, and a watchdog that re-parents it if it is unparented, so the UI no longer vanishes mid-session).
+--   1.4.2: (Anti-AFK: keeps the session from being disconnected after ~20 min of no input).
 --   1.4.1: (Fast summon runs on its own thread again, so rolling is never slowed by the other jobs; a floating button that opens AND closes the UI, drag to move).
 --   1.4.0: (Auto best team by the game's own power).
 --   1.3.1: (long runs: jobs inline in one thread, no Client.* requires, expired entries pruned, memory on Home).
@@ -38,7 +39,7 @@
 -- switches that spend (Auto summon) are never saved ON, webhook links never in code.
 
 (function()
-local VERSION="1.4.2"
+local VERSION="1.4.3"
 local ENV=(type(getgenv)=="function" and getgenv()) or _G
 if type(ENV.TristanRB)=="table" and type(ENV.TristanRB.Stop)=="function" then pcall(ENV.TristanRB.Stop) end
 local HUB={}
@@ -1615,14 +1616,38 @@ local function NekoUILib(deps)
     function Lib:CreateWindow(opts)
         local W: any={_conns={},_tabs={},_cats={},_search={},_inbox={},_unread=0,_visible=true,_key=Enum.KeyCode.LeftControl}
         Lib._windows[#Lib._windows+1]=W
-        local parent=nil
-        pcall(function() if type(deps.gethui)=="function" then parent=deps.gethui() end end)
-        if not parent then pcall(function() parent=game:GetService("CoreGui") end) end
-        local gui=new("ScreenGui",{Name="TristanHub",ResetOnSpawn=false,ZIndexBehavior=Enum.ZIndexBehavior.Sibling,IgnoreGuiInset=true,DisplayOrder=60})
-        pcall(function() gui:SetAttribute("TristanHub",true) end)
-        local ok=pcall(function() gui.Parent=parent end)
+        -- A protected, hard-to-find home for the window so the game can't wipe it ("UI หายแต่ยังอยู่ในเกม, ต้องรันใหม่"):
+        -- a random name and no tell-tale attribute (a game that scans PlayerGui for known hub GUIs can't match it),
+        -- gethui / protect_gui where the executor has them, then CoreGui, then PlayerGui as a last resort.
+        local function hiddenParent()
+            local p=nil
+            pcall(function() if type(deps.gethui)=="function" then p=deps.gethui() end end)
+            if not p then pcall(function() if type(gethui)=="function" then p=gethui() end end) end
+            if not p then pcall(function() if type(get_hidden_gui)=="function" then p=get_hidden_gui() end end) end
+            if not p then pcall(function() p=game:GetService("CoreGui") end) end
+            return p
+        end
+        local hidename=""; for _=1,12 do hidename=hidename..string.char(math.random(97,122)) end
+        local gui=new("ScreenGui",{Name=hidename,ResetOnSpawn=false,ZIndexBehavior=Enum.ZIndexBehavior.Sibling,IgnoreGuiInset=true,DisplayOrder=60})
+        local protect=(type(syn)=="table" and syn.protect_gui) or (type(protectgui)=="function" and protectgui) or (type(protect_gui)=="function" and protect_gui)
+        pcall(function() if protect then protect(gui) end end)
+        local ok=pcall(function() gui.Parent=hiddenParent() end)
         if not ok or not gui.Parent then pcall(function() gui.Parent=deps.LP:WaitForChild("PlayerGui",5) end) end
         W.Gui=gui
+        -- watchdog: if the game's anti-cheat unparents the window, put it straight back (works unless it was Destroy()ed).
+        -- W._conns is disconnected first in W:Destroy(), so a real Stop never trips this.
+        do
+            local healing=false
+            local function rehome()
+                if healing or gui.Parent~=nil then return end
+                healing=true
+                task.defer(function()
+                    pcall(function() gui.Parent=hiddenParent() or deps.LP:FindFirstChild("PlayerGui") end)
+                    healing=false
+                end)
+            end
+            connect(W._conns,gui:GetPropertyChangedSignal("Parent"),rehome)
+        end
         local scale=new("UIScale",{Scale=1},gui)
         local userScale=1 -- v4.7.0 (VALEN "UI Scale")
         local function fit()
