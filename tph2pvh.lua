@@ -1,7 +1,8 @@
 --!nocheck
 -- Tristan Hub (RollBrawl)
 -- Game: RollBrawl, PlaceId 127888232241302, Universe 10774764208. Built from dump ShiroNekoDump_127888232241302_20261205_185958.
--- Version: 1.4.7 (Anti-AFK uses clicks instead of a jump: VirtualUser left+right clicks plus a VirtualInputManager mouse-move, a lower-level input path.)
+-- Version: 1.4.8 (Auction: auto-bid up to 3 item names each with a max price, BUY NOW, a gems-held budget, and CLAIM ALL on the auction mail - ported from v1.5.1; nothing else changed.)
+--   1.4.7: (Anti-AFK uses clicks instead of a jump: VirtualUser left+right clicks plus a VirtualInputManager mouse-move, a lower-level input path.)
 --   1.4.5: (Anti-AFK now also nudges every 60 s, not only on the Idled event, so the ~15-20 min idle disconnect is actually prevented.)
 --   1.4.4: (Worker supervisor: the main loop is crash-wrapped with a heartbeat, and if it ever stops while the game is still up it is restarted - recovers "only the script stopped". Cannot help if the executor unloads the whole script.)
 --   1.4.3: (Anti-AFK is now a switch in Settings > System, on by default; keeps the session from being disconnected after ~20 min of no input).
@@ -87,10 +88,11 @@ local D={
     Schema=2,
     HookOn=false, Webhook="", HookPing="", HookSumAt="Mythic", HookWB=true, HookRush=true, HookRaid=true, HookER=false,
     SumGap=1.5,
+    AutoAuction=false, AucRules={{q="",max=0},{q="",max=0},{q="",max=0}}, AucBuyNow=true, AucMail=false, AucBudget=0, AucEndMin=0, AucEvery=15,
     AutoSummon=false, SumBanner="", SumCount=50, SumTier="normal", SumKeep=0, SumStopAt="Mythic", SumStopChars={}, SumMax=0,
     Folded={},
 }
-local SPEND={"AutoSummon"} -- rule 4: never ON after a restart
+local SPEND={"AutoSummon","AutoAuction"} -- rule 4: never ON after a restart
 local S={}
 local function loadcfg()
     local c=nil
@@ -147,6 +149,7 @@ local R={Run=true,Ready=false,Hydrating=false,Conns={},Inv={},StartAt=clock(),Mo
     Bags={next=0,n=0,prev=nil,sentAt=0,note=""},
     Focus={cur=nil,want=nil,at=0,tries=0,sent=0,note=""},
     Raid={waitUntil=0,runs=0,wins=0,note="",lobby=false,needLeave=false,fails=0,hostAt=nil,joinedAt=nil,joinId=nil,skip={},voted=nil,parties=nil},
+    Auc={note="",next=0,rule=0,seen={},bids=0,buys=0,lastBid={},mailNext=0,mailN=0,mailGems=0,mailNote="",mailPrev=nil},
     Party=nil,Revive=nil,Best={note="",next=0,sentAt=nil,want=nil,n=0,preview=""},Retry={n=0,note="",tries=0,sentAt=0},
     ER={waitUntil=0,runs=0,wins=0,note="",skip={},cur=nil},
     Team={want=nil,at=0,note="",kept=nil},LeaveSince=nil,
@@ -244,6 +247,14 @@ local TH={
     ["Rewards"]="รางวัล",["Auto claim rewards"]="เคลมรางวัลอัตโนมัติ",
     ["Claims the daily login reward, finished quests, the quest bonus and milestones when the game shows them ready."]="เคลมรางวัลล็อกอินรายวัน เควสที่เสร็จ โบนัสเควส และ milestone เมื่อเกมขึ้นว่าพร้อม",
     ["Webhook"]="Webhook",["Guild"]="กิลด์",
+    ["Auction"]="ประมูล",["Auto auction"]="ประมูลอัตโนมัติ",
+    ["Looks for the items you typed and bids the smallest raise the game allows (start price, or +10%), never over your max. Spends gems; your gems are held while you are on top and come back if someone outbids you. Never saved ON."]="หาของตามชื่อที่ใส่ แล้วบิดราคาขั้นต่ำที่เกมยอม (ราคาเริ่ม หรือ +10%) ไม่เกินราคาสูงสุดที่ตั้ง ใช้เพชร เพชรจะถูกกันไว้ตอนเรานำ และคืนถ้ามีคนบิดทับ ไม่จำค่าเปิดข้ามรอบ",
+    ["Item"]="ของชิ้นที่ ",[": name contains"]=": ชื่อมีคำว่า",[": max gems"]=": ราคาสูงสุด (เพชร)",["e.g. dragon egg"]="เช่น dragon egg",
+    ["Claim auction mail"]="เคลมของในเมลประมูล",
+    ["Presses the game's CLAIM ALL in the auction mail when something is waiting: items you won, bids returned, gems from sales, items that came back. Works with Auto auction off too. The mail holds 30; when it is full the game stops bids and sales."]="กด CLAIM ALL ในเมลประมูลให้เมื่อมีของรอ: ของที่ประมูลได้ เพชรที่บิดแล้วโดนทับ เพชรจากการขาย ของที่ขายไม่ออก ใช้ได้แม้ปิดประมูลอัตโนมัติ เมลเก็บได้ 30 ชิ้น ถ้าเต็มเกมจะไม่ให้บิดหรือขาย",
+    ["Use BUY NOW when it is at or under my max"]="กดซื้อทันที (BUY NOW) ถ้าราคาไม่เกินที่ตั้ง",
+    ["Most gems held in bids at once (0 = no cap)"]="เพชรที่ค้างในการบิดได้สูงสุด (0 = ไม่จำกัด)",
+    ["Only bid when it ends within (min, 0 = any time)"]="บิดเฉพาะของที่ใกล้จบภายใน (นาที, 0 = ทุกเวลา)",["Look again every (s)"]="ค้นหาใหม่ทุก (วิ)",
     ["Extra wait between summons (s)"]="รอเพิ่มระหว่างการสุ่ม (วิ)",
     ["The server takes one summon per 1 s (x50: 2 s). This adds time on top, so the game is not flooded with updates."]="เซิร์ฟรับสุ่มได้ 1 ครั้งต่อ 1 วิ (x50: 2 วิ) ค่านี้รอเพิ่มจากนั้น เกมจะได้ไม่อัปเดตถี่จนค้าง",
     ["Best team"]="ทีมที่ดีที่สุด",["Auto best team"]="ใส่ทีมที่ดีที่สุดอัตโนมัติ",
@@ -292,7 +303,7 @@ local function req(path)
 end
 -- v1.2.0: the modules are loaded by the backend after the window is up, each with a time limit (a stuck require no longer
 -- holds the window); shared (rules) first, client (live state) after
-local MOD_LIST={{"Defs","Shared.Defs"},{"Story","Shared.Story"},{"WB","Shared.WorldBoss"},{"Rush","Shared.BossRush"},{"Raid","Shared.Raid"},
+local MOD_LIST={{"Mail","Shared.Mail"},{"Auction","Shared.Auction"},{"Defs","Shared.Defs"},{"Story","Shared.Story"},{"WB","Shared.WorldBoss"},{"Rush","Shared.BossRush"},{"Raid","Shared.Raid"},
     {"ER","Shared.ElemRush"},{"Elements","Shared.Elements"},{"Meta","Shared.Meta"},
 }
 -- v1.3.1: the game's Client.* modules are no longer required (the executor may run them a second time, with their loops).
@@ -1245,6 +1256,157 @@ function F.bestTick()
     if not S.AutoBest or c<B.next then return end
     B.next=c+60
     F.bestApply(false)
+end
+
+-- ===================== auction: watch up to 3 item names, bid the smallest raise the game allows, up to your max (spends gems) =====================
+-- browse({cat,sort,page,q,buy}) -> {ok, list={id,g,sp,cur,nb,e,bo,top,mine}, closed, wait}; bid(id, amount); buynow(id, bo)
+function F.aucName(g)
+    if G.Auction and type(G.Auction.Name)=="function" then local ok,n=pcall(G.Auction.Name,g); if ok and type(n)=="string" then return n end end
+    return "?"
+end
+function F.aucHeld(d, id)
+    local ah=type(d)=="table" and type(d.ah)=="table" and d.ah or {}
+    local hold=type(ah.hold)=="table" and ah.hold or {}
+    local total,mine,n=0,0,0
+    for k,v in pairs(hold) do
+        local pv=type(v)=="table" and tonumber(v.p) or 0
+        total=total+pv; n=n+1
+        if k==id then mine=pv end
+    end
+    return total,mine,n
+end
+-- what to do with one entry for one rule: "buynow", amount | "bid", amount | nil, why
+function F.aucPlan(e,rule,d,now)
+    local A=G.Auction
+    if type(e)~="table" or e.id==nil then return nil,"bad entry" end
+    if e.mine then return nil,L("your own","ของคุณเอง") end
+    local left=(tonumber(e.e) or 0)-now
+    if left<=0 then return nil,L("ended","จบแล้ว") end
+    local name=F.aucName(e.g)
+    if not string.find(string.lower(name),string.lower(rule.q),1,true) then return nil,L("other item","ของอื่น") end
+    local gems=tonumber(d.gems) or 0
+    local total,mineHold,n=F.aucHeld(d,e.id)
+    if S.AucBuyNow and A and type(A.CanBuyNow)=="function" and A.CanBuyNow(e) then
+        local bo=tonumber(e.bo)
+        if bo and bo<=rule.max then
+            if gems<bo-mineHold then return nil,L("not enough gems for BUY NOW","เพชรไม่พอซื้อทันที") end
+            return "buynow",bo
+        end
+    end
+    if e.top then return nil,L("you are on top","คุณนำอยู่") end
+    if S.AucEndMin>0 and left>S.AucEndMin*60 then return nil,L("ends later than your window","ยังไม่ถึงเวลาที่ตั้งให้บิด") end
+    local amt=A and type(A.BidAt)=="function" and A.BidAt({cur=e.cur,sp=e.sp},1) or nil
+    amt=tonumber(amt)
+    if not amt then return nil,"no bid price" end
+    if amt>rule.max then return nil,L("price over your max","ราคาเกินที่ตั้งไว้") end
+    if gems<amt-mineHold then return nil,L("not enough gems","เพชรไม่พอ") end
+    if S.AucBudget>0 and total+(amt-mineHold)>S.AucBudget then return nil,L("over your budget for bids","เกินงบที่ตั้งไว้สำหรับบิด") end
+    local maxBids=A and tonumber(A.MaxBids) or 10
+    if mineHold==0 and n>=maxBids then return nil,L("too many bids at once","บิดพร้อมกันเกินจำนวนที่เกมให้") end
+    return "bid",amt
+end
+-- auction mail (Mail.List / Mail.Count(data) = data.mail.box): the game's CLAIM ALL = Auction("claim", "all")
+function F.mailCount(d)
+    if G.Mail and type(G.Mail.Count)=="function" then local ok,n=pcall(G.Mail.Count,d); if ok and tonumber(n) then return tonumber(n) end end
+    local box=type(d)=="table" and type(d.mail)=="table" and type(d.mail.box)=="table" and d.mail.box or nil
+    local n=0
+    for _ in pairs(box or {}) do n=n+1 end
+    return n
+end
+function F.aucTick()
+    local Au=R.Auc; local c=clock()
+    local p=F.invokeResult("auction",15)
+    if p and p.tag=="claim" then
+        local ok,r=F.reply(p)
+        if ok then
+            local n=tonumber(r.n) or 1; local gems=tonumber(r.gems) or 0; local full=tonumber(r.full) or 0
+            Au.mailN=Au.mailN+n; Au.mailGems=Au.mailGems+gems
+            Au.mailNote=L("claimed ","เคลมแล้ว ")..n..(gems>0 and (" · +"..F.fmt(gems)..L(" gems"," เพชร")) or "")
+            if full>0 then Au.mailNote=Au.mailNote..L(" · no room in your bag for "," · กระเป๋าเต็ม ยังเหลือ ")..full; Au.mailNext=c+300 end
+        else
+            Au.mailNote=L("mail: ","เมล: ")..tostring(r); Au.mailNext=c+60
+        end
+        return
+    end
+    if not p and not R.Inv.auction and S.AucMail and c>=Au.mailNext then
+        local d=F.data()
+        local n=type(d)=="table" and F.mailCount(d) or 0
+        -- after a claim, wait until the data shows the box changed (at most 3 s)
+        if n>0 and not (Au.mailPrev and n>=Au.mailPrev and c-(Au.mailAt or 0)<3) then
+            Au.mailPrev=n; Au.mailAt=c; Au.mailNext=c+5
+            F.invoke("auction","Auction","claim","claim","all",nil)
+            return
+        end
+        if n==0 then Au.mailPrev=nil end
+    end
+    if p then
+        local ok,r=F.reply(p)
+        if p.tag=="browse" then
+            if ok then
+                if r.closed then Au.note=L("the auction house is closed for now","ตลาดประมูลปิดอยู่ตอนนี้"); Au.next=c+60; return end
+                Au.list=type(r.list)=="table" and r.list or {}; Au.listRule=Au.rule; Au.listAt=c
+            else
+                if type(p.r1)=="table" and p.r1.wait then Au.next=c+3 else Au.note=L("browse: ","ดูรายการไม่ได้: ")..tostring(r); Au.next=c+30 end
+            end
+        else
+            local e=Au.pend
+            if ok then
+                if p.tag=="buynow" then Au.buys=Au.buys+1; Au.note=L("bought ","ซื้อแล้ว ")..(e and e.name or "?")..L(" - claim it in your mail"," - ไปเคลมในกล่องจดหมาย")
+                    F.hook(L("Auction: bought ","ประมูล: ซื้อ ")..(e and e.name or "?"),F.fmt(e and e.amt or 0)..L(" gems"," เพชร"),0x4CF0B0)
+                else Au.bids=Au.bids+1; Au.note=L("on top of ","นำอยู่ ")..(e and e.name or "?")..L(" with "," ด้วย ")..F.fmt(e and e.amt or 0) end
+            else
+                Au.note=tostring(p.tag)..": "..tostring(r)
+                if e then Au.lastBid[e.id]=c+30 end -- the game said no: leave that one for 30 s
+            end
+            Au.pend=nil
+        end
+        return
+    end
+    if not S.AutoAuction then return end
+    if R.Inv.auction or c<Au.next then return end
+    local d=F.data()
+    if type(d)~="table" then Au.note=L("waiting for game data","รอข้อมูลจากเกม"); return end
+    if not G.Auction then Au.note=L("auction module not readable","อ่านโมดูลประมูลไม่ได้"); return end
+    local okL,lv=pcall(G.Auction.Open,d,UID)
+    if okL and lv==false then Au.note=L("the game opens the auction at level 50","เกมเปิดตลาดประมูลที่เลเวล 50"); Au.next=c+60; return end
+    -- act on the list we have (bid / buy now), else browse the next rule
+    if Au.list and Au.listRule and c-(Au.listAt or 0)<5 then
+        local rule=S.AucRules[Au.listRule]
+        local now=math.floor(F.now())
+        local list=Au.list; Au.list=nil
+        if rule and rule.q~="" and rule.max>0 then
+            local best,bestAct,bestAmt,why=nil,nil,nil,nil
+            for _,e in ipairs(list) do
+                if not (Au.lastBid[e.id] and c<Au.lastBid[e.id]) then
+                    local act,amt=F.aucPlan(e,rule,d,now)
+                    -- a BUY NOW within the max is a sure win, so it comes before any bid; then the cheapest
+                    local better=act and (not best or (act=="buynow" and bestAct~="buynow") or (act==bestAct and amt<bestAmt))
+                    if better then best,bestAct,bestAmt=e,act,amt
+                    elseif not act and not why and amt~=L("other item","ของอื่น") then why=amt end
+                end
+            end
+            Au.seen[Au.listRule]=best and (F.aucName(best.g).." · "..F.fmt(bestAmt)) or (why or L("nothing matching","ไม่เจอของที่ตรง"))
+            if best then
+                Au.pend={id=best.id,name=F.aucName(best.g),amt=bestAmt}
+                Au.next=c+1.2 -- Auction.BidGap is 1 s
+                if bestAct=="buynow" then F.invoke("auction","Auction","buynow","buynow",best.id,bestAmt)
+                else F.invoke("auction","Auction","bid","bid",best.id,bestAmt) end
+                return
+            end
+        end
+    end
+    -- browse the next rule that has a name and a max
+    for _=1,3 do
+        Au.rule=(Au.rule%3)+1
+        local rule=S.AucRules[Au.rule]
+        if rule.q~="" and rule.max>0 then
+            Au.next=c+S.AucEvery/3
+            F.invoke("auction","Auction","browse","browse",{cat="all",sort="end",page=1,q=rule.q,buy=false},nil)
+            return
+        end
+    end
+    Au.note=L("type an item name and a max price first","ใส่ชื่อของและราคาสูงสุดก่อน")
+    Au.next=c+5
 end
 
 -- ===================== Discord webhook (link only in your config file) =====================
@@ -2849,6 +3011,7 @@ local tGuild=cFarm:Tab({Title=T("Guild"),Icon="draw:crown"})
 local tBattle=cFarm:Tab({Title=T("Battle"),Icon="draw:star"})
 local cSum=Window:Category({Title=T("Summon")})
 local tSum=cSum:Tab({Title=T("Fast summon"),Icon="draw:star"})
+local tAuc=cSum:Tab({Title=T("Auction"),Icon="draw:trophy"})
 local cSet=Window:Category({Title=T("Settings")})
 local tSet=cSet:Tab({Title=T("System"),Icon="draw:crown"})
 local tHook=cSet:Tab({Title=T("Webhook"),Icon="draw:star"})
@@ -3030,6 +3193,32 @@ buildCard(tSum,"Summon",function()
     end})
     UI.Sum=s:Paragraph({Title=T("Status"),Desc="…"})
 end)
+buildCard(tAuc,"Auction",function()
+    local s=section(tAuc,"Auction","Left")
+    UI.AucToggle=tog(s,"AutoAuction","Auto auction","Looks for the items you typed and bids the smallest raise the game allows (start price, or +10%), never over your max. Spends gems; your gems are held while you are on top and come back if someone outbids you. Never saved ON.",function(v)
+        if v then R.Auc.next=0; R.Auc.note=L("starting","กำลังเริ่ม") else R.Auc.note=L("turned off by you","คุณปิดเอง") end
+    end)
+    for i=1,3 do
+        step("auction item "..i)
+        s:Input({Title=T("Item")..i..T(": name contains"),Value=S.AucRules[i].q,Placeholder=T("e.g. dragon egg"),Callback=function(v)
+            if not guard() then return end
+            S.AucRules[i].q=string.sub(tostring(v or ""),1,40); save()
+        end})
+        s:Input({Title=T("Item")..i..T(": max gems"),Value=(S.AucRules[i].max>0 and tostring(S.AucRules[i].max) or ""),Placeholder="0",Callback=function(v)
+            if not guard() then return end
+            S.AucRules[i].max=math.floor(clamp(tonumber(v) or 0,0,1e12)); save()
+        end})
+    end
+    tog(s,"AucBuyNow","Use BUY NOW when it is at or under my max","")
+    tog(s,"AucMail","Claim auction mail","Presses the game's CLAIM ALL in the auction mail when something is waiting: items you won, bids returned, gems from sales, items that came back. Works with Auto auction off too. The mail holds 30; when it is full the game stops bids and sales.")
+    s:Input({Title=T("Most gems held in bids at once (0 = no cap)"),Value=(S.AucBudget>0 and tostring(S.AucBudget) or ""),Placeholder="0",Callback=function(v)
+        if not guard() then return end
+        S.AucBudget=math.floor(clamp(tonumber(v) or 0,0,1e12)); save()
+    end})
+    slider(s,"AucEndMin","Only bid when it ends within (min, 0 = any time)","",0,240,5)
+    slider(s,"AucEvery","Look again every (s)","",5,120,5)
+    UI.Auc=s:Paragraph({Title=T("Status"),Desc="…"})
+end)
 buildCard(tSet,"Settings",function()
     local s=section(tSet,"System","Left")
     pick(s,"Lang","Language","Language changes after the hub is run again.",{{"TH","ไทย"},{"EN","English"}},false)
@@ -3044,13 +3233,13 @@ buildCard(tSet,"Settings",function()
     s:Paragraph({Title=SELF_FILE,Desc=L("Save the script under this name in your executor's workspace folder.","เซฟสคริปต์เป็นไฟล์ชื่อนี้ในโฟลเดอร์ workspace ของตัวรัน")})
     s:Button({Title=T("Save config now"),Callback=function() writeConfig(); HUB.notify("Tristan",L("saved","บันทึกแล้ว")) end})
     s:Button({Title=T("Stop all"),Callback=function()
-        for _,k in ipairs({"AutoWB","AutoRush","AutoStory","AutoRaid","AutoER","AutoClaim","AutoGuild","AutoGBoss","AutoSummon","FocusBoss","FocusElite","WBBags"}) do S[k]=false end
+        for _,k in ipairs({"AutoWB","AutoRush","AutoStory","AutoRaid","AutoER","AutoClaim","AutoGuild","AutoGBoss","AutoSummon","AutoAuction","FocusBoss","FocusElite","WBBags"}) do S[k]=false end
         R.Sum.on=false
         if HUB.UI.SumToggle then R.Hydrating=true; pcall(function() HUB.UI.SumToggle:Set(false) end); task.delay(.1,function() R.Hydrating=false end) end
         save(); HUB.notify("Tristan",L("everything is off (switches show it after a re-run)","ปิดทุกอย่างแล้ว (สวิตช์จะแสดงหลังรันใหม่)"))
     end})
     s:Button({Title=T("Stop All & Close"),Callback=function()
-        for _,k in ipairs({"AutoWB","AutoRush","AutoStory","AutoRaid","AutoER","AutoClaim","AutoGuild","AutoGBoss","AutoSummon","FocusBoss","FocusElite","WBBags"}) do S[k]=false end
+        for _,k in ipairs({"AutoWB","AutoRush","AutoStory","AutoRaid","AutoER","AutoClaim","AutoGuild","AutoGBoss","AutoSummon","AutoAuction","FocusBoss","FocusElite","WBBags"}) do S[k]=false end
         writeConfig(); HUB.Stop()
     end})
     local si=section(tSet,"Event inspector","Right")
@@ -3107,6 +3296,16 @@ function F.refreshUI()
     safeDesc(UI.Story,F.storyText())
     safeDesc(UI.Sum,F.sumText())
     safeDesc(UI.Raid,F.raidText())
+    do
+        local Au=R.Auc; local lines={}
+        lines[1]=(S.AutoAuction and L("ON","เปิด") or L("Off","ปิด"))..L(" · bids "," · บิดไป ")..Au.bids..L(" · bought "," · ซื้อไป ")..Au.buys
+        local d=F.data()
+        if d then local total,_,n=F.aucHeld(d,nil); lines[#lines+1]=L("gems held in bids: ","เพชรที่ค้างในการบิด: ")..F.fmt(total).." ("..n..")" end
+        for i=1,3 do local r=S.AucRules[i]; if r.q~="" then lines[#lines+1]=i..". "..r.q.." ≤ "..F.fmt(r.max)..": "..tostring(Au.seen[i] or "—") end end
+        if d then lines[#lines+1]=L("mail waiting: ","เมลที่รอเคลม: ")..F.mailCount(d)..L(" · claimed "," · เคลมไป ")..Au.mailN..(Au.mailGems>0 and (" (+"..F.fmt(Au.mailGems)..")") or "")..(Au.mailNote~="" and (" · "..Au.mailNote) or "") end
+        if Au.note~="" then lines[#lines+1]=Au.note end
+        safeDesc(UI.Auc,table.concat(lines,"\n"))
+    end
     safeDesc(UI.Best,(R.Best.preview~="" and (L("best: ","ทีมที่ดีที่สุด: ")..R.Best.preview) or L("best: not worked out yet","ทีมที่ดีที่สุด: ยังไม่ได้คำนวณ"))..(R.Best.note~="" and ("\n"..R.Best.note) or ""))
     safeDesc(UI.Retry,(S.AutoRetry and L("ON","เปิด") or L("Off","ปิด"))..L(" · restarts "," · เริ่มใหม่ไป ")..R.Retry.n..(R.Retry.note~="" and ("\n"..R.Retry.note) or "")..(R.Revive and L("\nthe game is offering a restart","\nเกมกำลังให้เริ่มใหม่") or ""))
     safeDesc(UI.ER,F.erText())
@@ -3246,6 +3445,7 @@ local function workerLoop()
             job("Retry",F.retryTick)
             job("Best team",F.bestTick)
             job("Hook",F.hookTick)
+            job("Auction",F.aucTick)
             workerTick=workerTick+1
             if workerTick%4==0 then pcall(F.refreshUI) end
             if workerTick%240==0 then pcall(F.prune) end
